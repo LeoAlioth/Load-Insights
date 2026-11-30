@@ -4618,8 +4618,13 @@ def test_the_grid_is_read_as_far_behind_as_its_slowest_meter_needs():
     assert f._horizon() == 35.0
     f.meter_lag["Workshop boiler"] = [[3.0, 400.0]] * D.LAG_MIN_SAMPLES     # slow, learned: the cap
     assert f._horizon() == D.METER_WAIT_CAP_S
+    f._wait = f._horizon()
+    assert f.horizon_source()["set_by"] == "cap"                       # the diagnostics say what sets it
     f.horizon_skip = {"Workshop boiler"}
     assert f._horizon() == 35.0
+    f._wait = f._horizon()
+    src = f.horizon_source()
+    assert (src["seconds"], src["set_by"], src["skipped"]) == (35.0, "Hidrofor", ["Workshop boiler"]), src
     f.switch_on[D.SWITCH_PREFIX + "climate.mat"] = {T0: None}
     assert f._horizon() == D.EDGE_LAG_REACH_S
     f.wait_cap_s = 0.0
@@ -5317,7 +5322,13 @@ def test_a_load_inside_a_circuit_is_the_circuits_own_and_is_named_there():
     f._steps_over = lambda m, c, ph, since, up: [(t - 60.0, 1000.0, None, t - 60.0, t - 55.0)]   # Hiša's rise
     assert f.active_by_name(t) == {"Bojler": 1000.0}, f.active_by_name(t)
     grid.open_edges = []
+    f._now, f._wait = t, 0.0                      # the grid has been read to now
     assert f.active_by_name(t) == {}, "Hiša's run without the grid's is not a running load"
+    # ...unless the grid has not been read as far as its start yet (its horizon behind the
+    # meters): then Hiša's own run is what is running, until the grid's run takes over
+    f._wait = 180.0
+    got = f.active_by_name(t)
+    assert set(got) == {"Bojler"} and abs(got["Bojler"] - 1000.0) < 0.01, got
 
 
 LINK = "/config/integrations/integration/load_insights#config_entry=E"
@@ -5423,6 +5434,35 @@ def test_running_unmatched_meter_run():
     rows = f.running(t)
     assert len(rows) == 1 and rows[0]["name"] == "Hladilnik" and rows[0]["where"] == "Mansarda", rows
     assert rows[0]["ref"] == ("", 42)
+
+
+def test_a_meter_run_the_grid_has_not_read_yet_shows_at_once():
+    """Item 3 of the owner's 2026-10-30 list: the grid is read its horizon behind its meters, so a
+    load on a meter showed only once the grid's run of it opened - Hisa's floor heating 69-254 s
+    after its step (2026-11-29/30) though Hisa declares in ~15 s. A meter's run newer than what the
+    grid has been read to is listed off the meter's own library until the grid's run takes over."""
+    f = _running_fleet([], {"Mansarda": _mansarda("Hladilnik")}, {"Mansarda": False})
+    f._now, f._wait = T0 + 110.0, 180.0           # the grid read to T0 - 70: Mansarda's start not yet
+    rows = f.running(T0 + 110.0)
+    assert len(rows) == 1, rows
+    r = rows[0]
+    assert (r["name"], r["where"], r["watts"], r["since"], r["refs"]) == (
+        "Hladilnik", "Mansarda", 95.0, T0 + 100.0, {("Mansarda", 11)})
+    assert f.active_by_name(T0 + 110.0) == {"Hladilnik": 95.0}
+    # the grid read past its start and told nothing of it: the grid's word stands, no row
+    f._now = T0 + 400.0
+    assert f.running(T0 + 400.0) == []
+
+
+def test_a_pending_load_is_told_by_the_innermost_meter_only():
+    """A plug inside a circuit meter: both opened a run of one start; the plug's is the row."""
+    circuit = _mansarda(None)
+    plug = _mansarda("Hladilnik")
+    f = _running_fleet([], {"Hisa": circuit, "Plug": plug}, {"Hisa": False, "Plug": False})
+    f.parents = {"Plug": "Hisa"}
+    f._now, f._wait = T0 + 110.0, 180.0
+    rows = f.running(T0 + 110.0)
+    assert [(r["name"], r["where"]) for r in rows] == [("Hladilnik", "Plug")], rows
 
 
 def test_running_same_name_merges():

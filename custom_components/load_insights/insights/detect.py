@@ -8704,6 +8704,22 @@ class Fleet:
             wait = max(wait, EDGE_LAG_REACH_S)
         return min(self.wait_cap_s, wait)
 
+    def horizon_source(self) -> dict:
+        """What the horizon in force is and what sets it, for the diagnostics (the owner's
+        2026-10-30 list, item 3: tonight it could only be inferred): the seconds read behind
+        the meters, the meter whose declaring lag sets it - or the inputs' reach, or the
+        cap - and every meter's lag that counts."""
+        lags = {name: round(self._declare_lag(name), 1) for name in self.subs
+                if name not in self.horizon_skip and self._shares(name)}
+        top = max(lags, key=lags.get, default=None)
+        by = top
+        if (self.switch_on or self.main.inputs) and EDGE_LAG_REACH_S >= lags.get(top, 0.0):
+            by = "inputs"
+        if self.wait_cap_s < max([0.0] + list(lags.values())):
+            by = "cap"
+        return {"seconds": round(self._wait, 1), "set_by": by, "lags": lags,
+                "skipped": sorted(self.horizon_skip & set(self.subs))}
+
     def _det(self, name: str) -> Optional["Detector"]:
         """A meter's detector - the grid's under ""."""
         return self.subs.get(name) if name else self.main
@@ -10913,6 +10929,7 @@ class Fleet:
                 run.append(leg)
         rows: Dict[str, dict] = {}
         out: List[dict] = []
+        told: Set[int] = set()                    # id(_Open) of the meter runs a grid run already tells
         for run in runs:
             phases = "".join(sorted(ph for ph, _, _ in run))
             watts = sum(o.watts * k for _, o, k in run)
@@ -10931,6 +10948,7 @@ class Fleet:
                             for x in sub.phases[c].open_edges:
                                 if abs(x.since - e[0]) <= 0.01:
                                     found[id(x)] = (c, x, sub.phases[c].open_scale())
+                told.update(found)
                 if found:
                     det, ref_meter = sub, meter
                     pair_ph = "".join(sorted({c for c, _, _ in found.values()}))
@@ -10959,6 +10977,54 @@ class Fleet:
             if name:
                 rows[name] = row
             out.append(row)
+        # A meter's run whose start the grid has not been read to yet: the grid is
+        # read its horizon behind its meters, so a load on a meter showed only that
+        # much later - Hisa's floor heating 69-254 s after its step though Hisa
+        # declares in ~15 s (2026-11-29/30; the owner, 2026-10-30: "a sub-meter's
+        # own run shows at the meter's latency"). Shown off the meter's own library
+        # until the grid's run of it takes the row over; filing is untouched.
+        read_to = self._now - self._wait - MERGE_TOLERANCE_S
+        pending: Dict[str, List[List[tuple]]] = {}
+        for meter, sub in sorted(self.subs.items()):
+            legs = sorted(((c, x, st.open_scale()) for c, st in sub.phases.items() for x in st.open_edges
+                           if id(x) not in told and x.since > read_to), key=lambda leg: leg[1].since)
+            mruns: List[List[tuple]] = []
+            for leg in legs:
+                run = next((r for r in mruns if abs(r[0][1].since - leg[1].since) <= MERGE_TOLERANCE_S), None)
+                if run is None:
+                    mruns.append([leg])
+                else:
+                    run.append(leg)
+            pending[meter] = mruns
+        for meter, mruns in pending.items():
+            sub, mp, one = self.subs[meter], self.phase_map(meter), self.holds_one_device(meter)
+            # the innermost meter tells a load: a circuit meter's run started with one of a meter inside it is that one
+            inner = [r[0][1].since for m, rs in pending.items() if self._under(m, meter) and m != meter for r in rs]
+            for run in mruns:
+                if any(abs(t - run[0][1].since) <= MERGE_TOLERANCE_S for t in inner):
+                    continue
+                chans = "".join(sorted(c for c, _, _ in run))
+                watts = sum(x.watts * k for _, x, k in run)
+                since = min(x.since for _, x, _ in run)
+                phases = "".join(sorted({p for c, _, _ in run for p in (mp.get(c) or "")})) or chans
+                sid = sub._guess(chans, watts, now - since)
+                pair = next((q for q in sub.pairs if q.id == sid), None) if sid is not None else None
+                name = ((pair.name if pair else None) or meter) if one else (pair.name if pair else None)
+                ref = (meter, pair.id) if pair else None
+                row = {"name": name, "ref": ref, "refs": {ref} if ref else set(),
+                       "watts": watts, "phases": phases, "since": since,
+                       "where": None if one else meter,
+                       "tag": pair.guess().tag if pair and not name else ""}
+                if name and name in rows:
+                    r = rows[name]
+                    r["watts"] += watts
+                    r["since"] = min(r["since"], since)
+                    r["refs"] |= row["refs"]
+                    r["phases"] = "".join(sorted(set(r["phases"] + phases)))
+                    continue
+                if name:
+                    rows[name] = row
+                out.append(row)
         return out
 
     def active_by_name(self, now_ts: float) -> Dict[str, float]:
