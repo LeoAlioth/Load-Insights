@@ -8711,13 +8711,17 @@ class Fleet:
         cap - and every meter's lag that counts."""
         lags = {name: round(self._declare_lag(name), 1) for name in self.subs
                 if name not in self.horizon_skip and self._shares(name)}
-        top = max(lags, key=lags.get, default=None)
-        by = top
-        if (self.switch_on or self.main.inputs) and EDGE_LAG_REACH_S >= lags.get(top, 0.0):
-            by = "inputs"
-        if self.wait_cap_s < max([0.0] + list(lags.values())):
-            by = "cap"
-        return {"seconds": round(self._wait, 1), "set_by": by, "lags": lags,
+        # the same steps as _horizon, saying which one decides
+        by = max(lags, key=lags.get, default=None)
+        wait = lags.get(by, 0.0) if by is not None else 0.0
+        if (self.switch_on or self.main.inputs) and EDGE_LAG_REACH_S >= wait:
+            by, wait = "inputs", EDGE_LAG_REACH_S
+        if self.wait_cap_s < wait:
+            by, wait = "cap", self.wait_cap_s
+        # "seconds" is the horizon in force, worked out at the last MODEL_REFRESH_S step of the
+        # clock; "now" is what the lags learned since would make it
+        return {"seconds": round(self._wait, 1), "now": round(wait, 1), "set_by": by,
+                "cap": round(self.wait_cap_s, 1), "lags": lags,
                 "skipped": sorted(self.horizon_skip & set(self.subs))}
 
     def _det(self, name: str) -> Optional["Detector"]:

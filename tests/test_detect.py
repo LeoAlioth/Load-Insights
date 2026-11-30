@@ -4624,7 +4624,7 @@ def test_the_grid_is_read_as_far_behind_as_its_slowest_meter_needs():
     assert f._horizon() == 35.0
     f._wait = f._horizon()
     src = f.horizon_source()
-    assert (src["seconds"], src["set_by"], src["skipped"]) == (35.0, "Hidrofor", ["Workshop boiler"]), src
+    assert (src["seconds"], src["now"], src["set_by"], src["skipped"]) == (35.0, 35.0, "Hidrofor", ["Workshop boiler"]), src
     f.switch_on[D.SWITCH_PREFIX + "climate.mat"] = {T0: None}
     assert f._horizon() == D.EDGE_LAG_REACH_S
     f.wait_cap_s = 0.0
