@@ -182,6 +182,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
         self._room_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.roomrows")
         self._heat_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.heatnudge")
         self._thermal_said: Dict[str, str] = {}      # each Load Juggler load's last thermal-room reason, to log changes only
+        self.thermal_reasons: Dict[str, str] = {}    # dashboard device -> why it has no thermal room (INS-35), for the room sensor
 
     def _battery_capacity(self) -> Optional[float]:
         """The capacity sensor's kWh, held at its last good reading while it is
@@ -858,6 +859,8 @@ class InsightsCoordinator(DataUpdateCoordinator):
             if ent is not None and ent.device_id:
                 by_device.setdefault(ent.device_id, d.energy)
         out: Dict[str, dict] = {}
+        reasons: Dict[str, str] = {}
+        self.thermal_reasons = reasons
         entries = self.hass.config_entries.async_entries(JUGGLER_DOMAIN)
         self._thermal_note(None, f"{len(entries)} Load Juggler entries, "
                                  f"{sum(1 for e in entries if e.data.get(JUGGLER_DEVICE_TYPE) in JUGGLER_THERMOSTAT_KINDS)} tanks, "
@@ -882,10 +885,16 @@ class InsightsCoordinator(DataUpdateCoordinator):
                 self._thermal_note(entry, "no dashboard device on the thermostat's or power sensor's device" if sid is None
                                    else "its thermostat has no state")
                 continue
+
+            def note(text, entry=entry, sid=sid):
+                """Log the reason and keep it for the device's room sensor (INS-35: the log line
+                alone was unreadable once HA 2026.11 dropped /api/error_log)."""
+                self._thermal_note(entry, text)
+                reasons[sid] = f"{reasons[sid]}; {text}" if sid in reasons else text
             try:
                 current = float(state.attributes["current_temperature"])
             except (KeyError, TypeError, ValueError):
-                self._thermal_note(entry, "its thermostat reports no current temperature")
+                note("its thermostat reports no current temperature")
                 continue
             boost = None
             for ent in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -895,7 +904,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
             try:
                 boost = float(boost)
             except (TypeError, ValueError):
-                self._thermal_note(entry, "no boost setpoint")
+                note("no boost setpoint")
                 continue
             temps = await self._hourly_attribute(climate, "current_temperature", start, now)
             energy = [(t.timestamp(), v) for t, v in series.get(sid, ()) if v is not None]
@@ -919,7 +928,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
                     if room is not None:
                         modes = self._room_modes(entry, model, boost, rate, outdoor, outdoor_fc, sun, sun_fc,
                                                  registry, m_targets, now)
-                        self._thermal_note(entry, f"room model: C {model.c_kwh_per_k:.2f} kWh/K, UA {model.ua_w_per_k:.0f} W/K, "
+                        note(f"room model: C {model.c_kwh_per_k:.2f} kWh/K, UA {model.ua_w_per_k:.0f} W/K, "
                                                   f"G {model.g_w:.0f} W from {model.hours} hours")
                         out[sid] = {"room": room, "source": "room_model", "kind": kind.name,
                                     "c_kwh_per_k": round(model.c_kwh_per_k, 3), "ua_w_per_k": round(model.ua_w_per_k, 1),
@@ -928,17 +937,19 @@ class InsightsCoordinator(DataUpdateCoordinator):
                                     "heated_hours": model.heated, "residual_k": round(model.resid_k, 3),
                                     "temperature": current, "boost": boost, "modes": modes}
                         continue
-                self._thermal_note(entry, f"no room model ({why.get('reason') or 'no absorption rate or outdoor temperature'}); "
+                note(f"no room model ({why.get('reason') or 'no absorption rate or outdoor temperature'}); "
                                           "energy per degree instead")
             seen: Dict[str, int] = {}
             runs = heating_runs(energy, temps, seen, kind.allow_dips)
             learned = kwh_per_degree(runs, kind)
             if not learned:
-                self._thermal_note(entry, f"{len(runs)} clean heating runs in {len(temps)} hours of temperature, "
+                note(f"{len(runs)} clean heating runs in {len(temps)} hours of temperature, "
                                           f"{len(energy)} of energy; not enough or too uneven ({kind.name}); seen {seen}")
             room = room_from_thermal(learned[0], current, boost) if learned else None
+            if learned and room is None:
+                note(f"{learned[0]:.3f} kWh/K, but no room from {current} against boost {boost}")
             if room is not None:
-                self._thermal_note(entry, f"{learned[0]:.3f} kWh/K from {learned[2]} runs ({kind.name})")
+                note(f"{learned[0]:.3f} kWh/K from {learned[2]} runs ({kind.name})")
                 out[sid] = {"room": room, "kwh_per_degree": round(learned[0], 3),
                             "spread": round(learned[1], 2), "runs": learned[2], "kind": kind.name,
                             "temperature": current, "boost": boost}

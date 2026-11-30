@@ -467,8 +467,12 @@ class DeviceRoomSensor(CoordinatorEntity, SensorEntity):
         thermostat's kWh per degree (a tank or heater that Load Juggler runs) or the history ceiling."""
         data: Optional[InsightsData] = self.coordinator.data
         thermal = (data.device_thermal or {}).get(self._energy) if data else None
-        return {"source": "thermal" if thermal else "history",
-                **{k: v for k, v in (thermal or {}).items() if k != "modes"}}      # the modes sit on the forecast sensor
+        attrs = {"source": "thermal" if thermal else "history",
+                 **{k: v for k, v in (thermal or {}).items() if k != "modes"}}     # the modes sit on the forecast sensor
+        reason = getattr(self.coordinator, "thermal_reasons", {}).get(self._energy)
+        if reason and not thermal:
+            attrs["thermal_reason"] = reason   # a thermostat's device with no thermal figure says why (INS-35)
+        return attrs
 
     @property
     def available(self) -> bool:
