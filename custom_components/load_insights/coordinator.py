@@ -891,11 +891,16 @@ class InsightsCoordinator(DataUpdateCoordinator):
                 alone was unreadable once HA 2026.11 dropped /api/error_log)."""
                 self._thermal_note(entry, text)
                 reasons[sid] = f"{reasons[sid]}; {text}" if sid in reasons else text
+            temps = await self._hourly_attribute(climate, "current_temperature", start, now)
             try:
                 current = float(state.attributes["current_temperature"])
             except (KeyError, TypeError, ValueError):
-                note("its thermostat reports no current temperature")
-                continue
+                # right after Home Assistant starts a thermostat has no temperature yet: its last
+                # recorded hour stands in, or every restart cost the room figure an hour (INS-35)
+                if not temps:
+                    note("its thermostat reports no current temperature")
+                    continue
+                current = temps[max(temps)]
             boost = None
             for ent in er.async_entries_for_config_entry(registry, entry.entry_id):
                 if ent.domain == "number" and (ent.unique_id or "").endswith(JUGGLER_BOOST_SUFFIX):
@@ -906,7 +911,6 @@ class InsightsCoordinator(DataUpdateCoordinator):
             except (TypeError, ValueError):
                 note("no boost setpoint")
                 continue
-            temps = await self._hourly_attribute(climate, "current_temperature", start, now)
             energy = [(t.timestamp(), v) for t, v in series.get(sid, ()) if v is not None]
             kind = KINDS[kind_name]       # from the load's device type in Load Juggler
             if kind.name == "room":
