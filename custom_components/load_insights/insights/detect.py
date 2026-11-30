@@ -2333,6 +2333,9 @@ class PhaseState:
     floor_days: List[list] = field(default_factory=list, repr=False, compare=False)
     # base_load_at's smoothed day profile, kept while floor_days is the same list and unchanged (_floor_rev)
     _floor_rev: int = field(default=0, repr=False, compare=False, metadata=DERIVED)
+    # a reading of 0 is a draw (a sub-meter: a plug reads 0 W with its device off), set by
+    # Detector.step from Detector.zero_is_off - see _note_minimum
+    zero_is_off: bool = field(default=False, repr=False, compare=False, metadata=DERIVED)
     _floor_prof: Optional[tuple] = field(default=None, repr=False, compare=False, metadata=DERIVED)
     _resolved: List["Run"] = field(default_factory=list, repr=False, compare=False, metadata=DERIVED)
     # the open edge another leg vouched is stopping, for _pair to close
@@ -2408,9 +2411,13 @@ class PhaseState:
 
     def _note_minimum(self, ts: float, w: float) -> None:
         """The reading's minimum in this hour of this day (floor_days), the
-        last BASE_LOAD_DAYS days kept; a reading of 0 or less is an outage or
-        a dropped meter, not a draw, and is left out."""
-        if w <= 0.0:
+        last BASE_LOAD_DAYS days kept. A reading under 0 is never a draw; one of
+        exactly 0 is an outage or a dropped meter on the grid meter, left out,
+        but on a sub-meter it is its device switched off (zero_is_off): left
+        out there, a plug's minimum was its device RUNNING - the Bee Room
+        Heater's base load read ~980 W, and subtracted from the site's it drove
+        Kozolec's to 0 (INS-37, 2026-11-30)."""
+        if w < 0.0 or (w == 0.0 and not self.zero_is_off):
             return
         day, hour = int(ts // 86400), int((ts % 86400) // 3600)
         if not self.floor_days or self.floor_days[-1][0] != day:
@@ -5339,6 +5346,8 @@ def edge_story(edges: Sequence[StepGroup], pair: "Pair") -> Dict[str, dict]:
 @dataclass
 class Detector:
     phases: Dict[str, PhaseState] = field(default_factory=lambda: {p: PhaseState() for p in PHASES})
+    # a sub-meter's detector: a reading of 0 is its device off, a draw (PhaseState.zero_is_off; Fleet._run sets it)
+    zero_is_off: bool = field(default=False, repr=False, compare=False, metadata=DERIVED)
     held: List[Run] = field(default_factory=list)          # closed, waiting for a partner phase
     pairs: List[Pair] = field(default_factory=list)
     recent: List[dict] = field(default_factory=list)           # last sessions with their pair id
@@ -5590,6 +5599,7 @@ class Detector:
     def step(self, ts: float, ph: str, w: float) -> None:
         """One reading, once everything due before it is done (_advance)."""
         self._clock = ts if self._clock is None else max(self._clock, ts)
+        self.phases[ph].zero_is_off = self.zero_is_off
         qm, pvm = self._q.get(ph) or {}, self._pv.get(ph) or {}
         if self._day_from is not None:
             day = self._day_rows.get(ph)
@@ -8585,6 +8595,7 @@ class Fleet:
             elif cls == 0:
                 ts, name, ph, w = meters[isub]
                 isub += 1
+                self.subs[name].zero_is_off = True
                 self.subs[name].step(ts, ph, w)
                 self._dues.pop(name, None)
             elif rank <= 1:

@@ -7108,6 +7108,31 @@ def test_the_base_load_is_the_hour_of_days_minimum_not_the_idle_floor():
     assert abs(st.base_load_at(day0 + 14 * 86400.0 + 3600.0 * 2.5) - 150.0) < 1e-6
 
 
+def test_a_sub_meters_zero_reading_is_its_device_off_and_counts_toward_its_base_load():
+    """INS-37, 2026-11-30: a plug reads exactly 0 W while its device is off. Left out as an
+    outage, its hour-of-day minimum was the device running - the Bee Room Heater's base load
+    read ~980 W and, subtracted from the site's, drove Kozolec's to 0. On a sub-meter
+    (zero_is_off, set by Fleet._run) a 0 is a draw; on the grid meter it stays an outage."""
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+
+    def heater(zero_is_off):
+        st = D.PhaseState()
+        st.baseline, st.noise, st.level = 0.0, 5.0, 0.0
+        st.zero_is_off = zero_is_off
+        for k in range(24 * 6):                         # a 1 kW heater on for 20 min of every hour, else 0 W
+            st.process(day0 + k * 600.0, 1000.0 if k % 6 < 2 else 0.0)
+        return st.base_load_at(day0 + 3600.0 * 2.5)
+
+    assert heater(True) == 0.0
+    assert abs(heater(False) - 1000.0) < 1e-6        # the grid meter's rule, as before
+
+    # the fleet marks its sub-meters' detectors, never the grid's
+    f = D.Fleet()
+    f.process({"a": [(day0 + 30.0, 300.0), (day0 + 90.0, 300.0)]},
+              {"Plug": {"a": [(day0 + 60.0, 0.0), (day0 + 120.0, 0.0)]}}, now_ts=day0 + 600.0)
+    assert f.subs["Plug"].zero_is_off is True and f.main.zero_is_off is False
+
+
 def test_a_named_loads_live_watts_are_its_model_pulled_toward_the_phase_by_its_share_squared():
     """The owner, 2026-10-30: a run's shown watts come from its step groups,
     not the phase level; the phase's carry above its base load corrects them

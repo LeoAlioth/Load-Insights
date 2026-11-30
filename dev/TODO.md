@@ -10,12 +10,6 @@ Completed items are removed - history lives in `git log` and `RELEASE_NOTES.md`.
 
 ### Bugs
 
-- [ ] **INS-37 [FEATURE] Base load = the minimum of each hour of the day, over ten days.** *(the owner's 2026-10-30 list, item 1)* What the sensor shows now is the
-  detector's idle floor, which climbs over every long load lost at a close - "literally the definition of unknown
-  loads, not base load" (the owner). Per phase: the minimum of the meter's reading in each hour of the day, kept
-  for the last 10 days (a 10 x 24 table stored with the phase, zero readings left out), the base load at any moment
-  the lowest of those minima for that hour, smoothed over the neighbouring hours (3 h) and interpolated between hour
-  centres; energy = that x time. It stays under the real loads at all times. The detector's own floor stays internal. **Built 2026-10-30 (ddb9e32), live since 0.5.0; the TODO was not updated then.** To close: on Home and Kozolec, the base load sensors stay under the real loads at all times. **2026-11-30 check FAILED - back to code work (the owner):** two days of history: Home whole site 0 W always, Delavnica 0 W always, Hiša median 40 W, Mansarda 57 W; Kozolec whole site 0 W (max 2), inverter 0 W, **Bee Room Heater median 980 W** (0 / ~1 kW). A one-device meter whose device runs for hours every night (the bee heater, the room far under its setpoint) gets the device itself as its hour-of-day minimum, and the parent's base load (its floor less the inner meters' base loads) is driven to 0 - Kozolec never draws under ~70 W. Fix to design and bench: a one-device meter's base load is its standby (readings while its device is off) or none; then check the parents get theirs back; the Energy dashboard's base-load entries follow.
 - [ ] **INS-40 [BUG] Long runs closed by other loads' falls.** *(the owner's 2026-10-30 list, item 4)* Susilna hidden: the base run is declared 12 of 12 nights and
   closed within the hour by another load's fall (`_pair`, `_combination`, `_unseen_stop`, `MAX_OPEN_EDGES`); Talno
   gretje's run closed at 20:39 on a 60 W fall while the mat stayed on, the grid's run of the name then read half
@@ -45,6 +39,12 @@ Completed items are removed - history lives in `git log` and `RELEASE_NOTES.md`.
 
 ## 2. Built - waiting for live validation only
 
+- [ ] **INS-37 [FEATURE] Base load = the minimum of each hour of the day, over ten days.** *(the owner's 2026-10-30 list, item 1)* What the sensor shows now is the
+  detector's idle floor, which climbs over every long load lost at a close - "literally the definition of unknown
+  loads, not base load" (the owner). Per phase: the minimum of the meter's reading in each hour of the day, kept
+  for the last 10 days (a 10 x 24 table stored with the phase, zero readings left out), the base load at any moment
+  the lowest of those minima for that hour, smoothed over the neighbouring hours (3 h) and interpolated between hour
+  centres; energy = that x time. It stays under the real loads at all times. The detector's own floor stays internal. **Built 2026-10-30 (ddb9e32), live since 0.5.0; the TODO was not updated then.** To close: on Home and Kozolec, the base load sensors stay under the real loads at all times. **2026-11-30 check FAILED - back to code work (the owner):** two days of history: Home whole site 0 W always, Delavnica 0 W always, Hiša median 40 W, Mansarda 57 W; Kozolec whole site 0 W (max 2), inverter 0 W, **Bee Room Heater median 980 W** (0 / ~1 kW). A one-device meter whose device runs for hours every night (the bee heater, the room far under its setpoint) gets the device itself as its hour-of-day minimum, and the parent's base load (its floor less the inner meters' base loads) is driven to 0 - Kozolec never draws under ~70 W. Fix to design and bench: a one-device meter's base load is its standby (readings while its device is off) or none; then check the parents get theirs back; the Energy dashboard's base-load entries follow. **Root cause and fix 2026-11-30 (tests only, not deployed):** not the hours of running - `PhaseState._note_minimum` left every reading of 0 or less out as an outage, and a plug reads exactly 0 W with its device off, so a plug's minimum only ever saw the device running. Now a sub-meter's 0 is a draw (`Detector.zero_is_off`, set by `Fleet._run` for every sub-meter; the grid meter keeps leaving 0 out as an outage; under 0 is never a draw). Test `test_a_sub_meters_zero_reading_is_its_device_off_and_counts_toward_its_base_load`; run_all.py 0 failures. A readout only - detection never reads the base load, so no card. To close: after the install, the Bee Room Heater's base load near 0 and Kozolec's and Home's site base loads above 0 and under the real loads.
 - [ ] **INS-39 [BUG] A grid edge a sub-meter has claimed is judged at once; the horizon only for unclaimed edges.** *(the owner's 2026-10-30 list, item 3)* Today the
   whole grid is read `Fleet._horizon` behind the slowest sharing meter (up to `METER_WAIT_CAP_S`, 300 s), so Hiša's
   floor heating showed 4.5 min after its step though Hiša declares in ~15 s (the owner: "we are not taking hierarchy
