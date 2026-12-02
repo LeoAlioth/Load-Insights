@@ -835,15 +835,6 @@ MATCH_DURATION_FACTOR = 3.0
 # The daily rewrite's length split (Pair.learn_split): runs on each side of
 # the largest gap in a pair's run memory, at least. A count (RUN_MEMORY is 12).
 SPLIT_MIN_RUNS = 4
-# Signatures of one phase set whose start clusters sit within this many of the clusters' own spread (watts_mad)
-# of each other, and whose pairs are alike, are one signature: a load whose start size drifts - the kiln's
-# 5.76 -> 6.05 kW over a firing - is cut into neighbouring clusters, each with pairs of its own
-# (_join_neighbours). A count of measured spreads, not watts.
-SIGNATURE_REACH_MADS = 3.0
-# ...and only for a start at least this many noises (of its phases together) tall: below that the clusters'
-# spread is the noise's, the spread reaches every look-alike, and the join would make blobs out of loads
-# nobody could tell apart (Home, 2026-10-26: 14 signatures of 17-22 W steps made one). Also a count.
-SIGNATURE_REACH_NOISES = 50.0
 # Pairs that closed on the same stop (fall) group, on the same phases, are one pair when their power factors,
 # lengths and sizes are alike - loosely, since a load's rises differ (the hidrofor's three) and only the fall is
 # steady - and their runs never overlapped (_join_shared_stops; the owner, 2026-11-02). A pair counts for a stop
@@ -861,6 +852,11 @@ JOIN_PF_LOOSE = 2.0
 JOIN_LEN_FACTOR = 4.0
 JOIN_POWER_FACTOR = 1.25
 JOIN_OVERLAP_MAX = 1
+# Pairs that opened on the same start (rise) group join the same way (_join_shared_starts, INS-36), and only when
+# their rises lie within this many of the larger of their stop groups' ranges of each other: a rise group is wide
+# on purpose and may hold two loads' starts, a fall group is the narrow one (the owner, 2026-12-02: about twice).
+# A count of a measured spread, not watts.
+JOIN_RISE_RANGES = 2.0
 # The daily repair's hints that a signature is two loads (_hint_split; spec
 # docs/specs/2026-10-26-pair-signatures.md section 11): its runs' lengths
 # fall in two modes at least MATCH_DURATION_FACTOR apart AND the rarer mode
@@ -1977,7 +1973,7 @@ def running_markdown(rows: List[dict], link: str, offered=frozenset(), cap: int 
 def _reclaim_mark(pair: "Pair") -> tuple:
     """Everything of ``pair`` that ``_described(o).alike(pair, noise)`` reads, for a pair not born in a value."""
     return (pair.phases, pair.name, pair.split_s, pair.split_side, pair.duration_s, tuple(sorted(pair.power.items())),
-            pair.power_mad, pair.count, pair.pf, pair.pf_mad)
+            pair.power_mad, pair.count, pair.pf, pair.pf_mad, tuple(sorted(pair.locations.items())))
 
 
 def _described(orphan: dict) -> "Pair":
@@ -7148,11 +7144,11 @@ class Detector:
         for x in fresh:
             x.signature = self._new_signature()
         if self.pairs:
-            self._join_signatures()          # also for a library that has signatures: the neighbour join is new
+            self._join_signatures()          # also for a library that has signatures: the shared-group joins are new
 
     def _join_signatures(self) -> None:
-        """One signature per start cluster and phase set: the pairs a setting's values split one load into.
-        And the several pairs one name sits on, when they are otherwise alike."""
+        """One signature per device and phase set: the pairs a setting's values split one load into. A name never
+        joins signatures: the signatures one name sits on are a family, and only the name makes it (INS-36)."""
         if self._votes is None:
             self._rebuild_votes()
         by: Dict[Tuple[int, str], List["Pair"]] = {}
@@ -7164,40 +7160,62 @@ class Detector:
             pairs.sort(key=lambda x: (not x.name, -x.count))
             for other in pairs[1:]:
                 self._join(pairs[0], other)
-        named: Dict[Tuple[str, str], List["Pair"]] = {}
-        for pair in self.pairs:
-            if pair.name:
-                named.setdefault((pair.name, pair.phases), []).append(pair)
-        for pairs in named.values():
-            pairs.sort(key=lambda x: -x.count)
-            noise = max((self.phases[p].noise for p in pairs[0].phases if p in self.phases), default=MIN_NOISE_W)
-            for other in pairs[1:]:
-                if pairs[0].alike(other, noise, inputs=False):
-                    self._join(pairs[0], other)
-        self._join_neighbours()
         self._join_shared_stops()
+        self._join_shared_starts()
 
-    def _join_neighbours(self) -> None:
-        """One signature from the pairs of start clusters that neighbour each other (SIGNATURE_REACH_MADS) on the
-        same phase set, direction and meter, when the pairs are alike: a start size that drifts is cut into
-        clusters side by side, and each cluster's runs make pairs of their own (Home's kiln, 2026-10-26:
-        seven two-phase clusters from 5.76 to 6.05 kW, seven signatures, one of them named). Nearest pairs first;
-        _join still refuses a pair kept apart on purpose, split by length or named differently."""
-        by: Dict[Tuple[str, str], List[Tuple[float, float, "Pair"]]] = {}
+    def _rises_of(self, sid: int) -> Dict[int, Dict[int, float]]:
+        """The start groups, after the daily joins, that pair ``sid``'s runs opened on: start -> {the stop group each
+        such run closed on: how many}. Runs with no stop of their own are left out: they say nothing of the stop."""
+        out: Dict[int, Dict[int, float]] = {}
+        for d, n in ((self._votes or {}).get(sid) or {}).items():
+            if d < 0:
+                row = out.setdefault(self._final((-d) // PAIR_ID_BASE), {})
+                stop = self._final((-d) % PAIR_ID_BASE)
+                row[stop] = row.get(stop, 0.0) + n
+        return out
+
+    def _fall_range(self, gid: int) -> float:
+        """A fall group's spread of sizes, watts: about its 5-95 % span, 4 of its mean absolute deviations."""
+        c = self.cluster(gid)
+        return 4.0 * c.watts_mad if c is not None else 0.0
+
+    def _join_shared_starts(self) -> None:
+        """One signature from the pairs whose runs opened on the same start group on the same phases (INS-36, the
+        owner 2026-12-02): a load whose stop differs from run to run (Home's old upright freezer). A rise group is
+        weaker evidence than a fall group - wide on purpose, and it can hold another load's starts (the hidrofor's
+        surge starts beside a 1 kW heater) - so on top of _loosely_alike each pair must close on its own stop
+        above chance (partner_evidence), their sizes are compared on the stop side (the learned stop/start ratio
+        times the start), and their rises may differ by at most JOIN_RISE_RANGES of the larger stop's range."""
+        if self._votes is None:
+            self._rebuild_votes()
+        by: Dict[Tuple[int, str], List[Tuple["Pair", int]]] = {}
         for pair in self.pairs:
-            home = self._home.get(pair.id)
-            c = self.cluster(home) if home is not None else None
-            if c is not None and c.up and c.watts >= SIGNATURE_REACH_NOISES * sum(
-                    (self.phases[p].noise or MIN_NOISE_W) if p in self.phases else MIN_NOISE_W for p in c.phase):
-                by.setdefault((c.phase, c.owner), []).append((c.watts, c.watts_mad, pair))
-        for rows in by.values():
-            pairs = sorted(((abs(w1 - w2), a, b) for i, (w1, m1, a) in enumerate(rows) for w2, m2, b in rows[i + 1:]
-                            if a.signature != b.signature and abs(w1 - w2) <= SIGNATURE_REACH_MADS * max(m1, m2)),
-                           key=lambda x: x[0])
-            for _, a, b in pairs:
-                noise = max((self.phases[p].noise for p in a.phases if p in self.phases), default=MIN_NOISE_W)
-                if a.signature != b.signature and a.alike(b, noise, inputs=False):
-                    self._join(a, b)
+            noise = sum((self.phases[p].noise or MIN_NOISE_W) if p in self.phases else MIN_NOISE_W for p in pair.phases)
+            if sum(pair.power.values()) < JOIN_STOP_NOISES * noise:
+                continue
+            starts = self._rises_of(pair.id)
+            total = sum(sum(row.values()) for row in starts.values())
+            for start, row in starts.items():
+                n = sum(row.values())
+                stop = max(row, key=row.get)
+                if n >= JOIN_STOP_MIN_RUNS and n >= JOIN_STOP_MIN_SHARE * total and self.partner_evidence(start, stop) > 0:
+                    by.setdefault((start, pair.phases), []).append((pair, stop))
+        for start_phases, rows in by.items():
+            start = start_phases[0]
+            rows.sort(key=lambda x: -x[0].count)
+            stop_w = {}
+            for pair, stop in rows:
+                r = self.pair_ratio(start, stop)
+                stop_w[pair.id] = {ph: w * math.exp(r[0]) for ph, w in pair.power.items()} if r else pair.power
+            for i, (other, s2) in enumerate(rows):
+                for keep, s1 in rows[:i]:
+                    if keep.signature == other.signature:
+                        continue
+                    reach = JOIN_RISE_RANGES * max(self._fall_range(s1), self._fall_range(s2))
+                    if abs(sum(keep.power.values()) - sum(other.power.values())) > reach:
+                        continue
+                    if self._loosely_alike(keep, other, stop_w[keep.id], stop_w[other.id]) and self._join(keep, other):
+                        break
 
     def _stops_of(self, sid: int) -> Dict[int, float]:
         """The stop groups, after the daily joins, that pair ``sid``'s runs closed on, with how many each."""
@@ -7213,9 +7231,11 @@ class Detector:
         """In how many of their remembered run windows two pairs ran at once."""
         return sum(1 for s1, e1 in a.runs for s2, e2 in b.runs if s1 < e2 and s2 < e1)
 
-    def _loosely_alike(self, a: "Pair", b: "Pair") -> bool:
-        """Alike enough to be one pair when they share a stop group (JOIN_*): the same phases, power
-        factors within a loose tolerance, lengths and per-phase watts within a factor, never running at once."""
+    def _loosely_alike(self, a: "Pair", b: "Pair", wa: Optional[Dict[str, float]] = None,
+                       wb: Optional[Dict[str, float]] = None) -> bool:
+        """Alike enough to be one signature when they share a step group (JOIN_*): the same phases, power
+        factors within a loose tolerance, lengths and per-phase watts (``wa`` / ``wb``, the pairs' own by
+        default) within a factor, never running at once."""
         if a.phases != b.phases or a is b:
             return False
         if a.pf is not None and b.pf is not None and \
@@ -7224,8 +7244,9 @@ class Detector:
         lo, hi = sorted((max(a.duration_s, 1.0), max(b.duration_s, 1.0)))
         if hi / lo > JOIN_LEN_FACTOR:
             return False
+        wa, wb = wa or a.power, wb or b.power
         for ph in a.phases:
-            x, y = sorted((max(a.power.get(ph, 0.0), 1.0), max(b.power.get(ph, 0.0), 1.0)))
+            x, y = sorted((max(wa.get(ph, 0.0), 1.0), max(wb.get(ph, 0.0), 1.0)))
             if y / x > JOIN_POWER_FACTOR:
                 return False
         return self._overlaps(a, b) <= JOIN_OVERLAP_MAX
@@ -7254,8 +7275,9 @@ class Detector:
                         break
 
     def _join(self, keep: "Pair", other: "Pair") -> bool:
-        """Put ``other``'s signature into ``keep``'s, unless the two were kept apart on purpose: named apart, a run
-        kept out of the other, or split by length. The name goes to every member."""
+        """Put ``other``'s signature into ``keep``'s, unless the two were kept apart on purpose: named apart or a run
+        kept out of the other. The name goes to every member. A length split never blocks it (INS-36 decision 4):
+        it may separate a load's runs into pairs, not the load into signatures."""
         if keep.signature == other.signature:
             return False
         fa, fb = self.signature_of(keep), self.signature_of(other)
@@ -7264,8 +7286,7 @@ class Detector:
         apart = {m.id: {self._current(x) for x in m.apart} for m in fa + fb}    # once per member, not per pair of them
         for a in fa:
             for b in fb:
-                if (a.id in apart[b.id] or b.id in apart[a.id]
-                        or not a.takes_len(b.duration_s) or not b.takes_len(a.duration_s)):
+                if a.id in apart[b.id] or b.id in apart[a.id]:
                     return False
         self._merge_signature(other.signature, keep.signature)
         return True
@@ -7845,7 +7866,7 @@ class Detector:
                 out.setdefault(pair.name, []).append(pair.id)
         return out
 
-    def name_descriptors(self) -> List[dict]:
+    def name_descriptors(self, parents: Optional[Dict[str, Optional[str]]] = None) -> List[dict]:
         """What a named load would need to be recognised again.
 
         Naming a load is the one thing in the library the USER put there, and
@@ -7854,24 +7875,42 @@ class Detector:
         re-learned from history in a few minutes; a name is not."""
         # ...and the names still waiting from the last reset: one reset on
         # top of another dropped every name whose load had not run in between
-        # (Home, 2026-09-29: the floor mat, the kiln and the washer)
+        # (Home, 2026-09-29: the floor mat, the kiln and the washer). Each carries where it was given
+        # (most_specific): it may come back only there (_placed_for, INS-36 5a)
         return [{"name": pair.name, "phases": pair.phases, "power": dict(pair.power),
-                 "duration_s": pair.duration_s, "pf": pair.pf}
+                 "duration_s": pair.duration_s, "pf": pair.pf,
+                 "where": most_specific(pair.locations, pair.count, parents)}
                 for pair in self.pairs if pair.name] + [dict(o) for o in self.orphan_names]
 
     def carry_names(self, descriptors: List[dict]) -> None:
         """Take names into a fresh library."""
         self.orphan_names = [dict(d) for d in descriptors if d.get("name")]
 
-    def awaited(self, s: Run) -> bool:
-        """Does a name a reset carries look like this run - so that filed
-        here, its pair takes the name back (_reclaim)?"""
-        if not self.orphan_names:
+    def awaited(self, s: Run, meter: str = "main") -> bool:
+        """Does a name a reset carries, given where meter ``meter`` saw this
+        run, look like it - so that filed here, its pair takes the name back
+        (_reclaim)? A name given elsewhere is no claim on it: Sušilna's heater
+        run took Le Hottie, given on Mansarda (INS-29, INS-36 5a). A name
+        carried from before names knew their place is no less welcome anywhere
+        than it was."""
+        names = [o for o in self.orphan_names if o.get("where", meter) == meter]
+        if not names:
             return False
         noise = max((self.phases[p].noise for p in s.phases if p in self.phases), default=MIN_NOISE_W)
         probe = Pair(id=-1, phases=s.phases, power=s.power_by_phase(), duration_s=s.duration_s, pf=s.pf,
                           count=1, first_seen=s.start, last_seen=s.start)
-        return any(_described(o).alike(probe, noise) for o in self.orphan_names)
+        return any(_described(o).alike(probe, noise) for o in names)
+
+    @staticmethod
+    def _placed_for(orphan: dict, pair: "Pair") -> bool:
+        """Is ``pair`` where the waiting name was given: seen by that meter in at least half its runs (most_specific's
+        rule), or by none for a name given on the grid. One carried from before names knew their place: anywhere."""
+        where = orphan.get("where")
+        if where is None:
+            return True
+        if where == "main":
+            return not any(k * 2 >= pair.count for k in pair.locations.values())
+        return pair.locations.get(where, 0) * 2 >= pair.count
 
     def device_pair(self, s: Run) -> Optional["Pair"]:
         """The pair this run's device would take it into, filed now -
@@ -7889,11 +7928,13 @@ class Detector:
         so a name only returns to something that looks like what wore it. If
         the site really did change - the reason to reset by hand - nothing
         matches and the name simply never comes back, which is the right
-        answer rather than a special case."""
-        if pair.name or not self.orphan_names:
+        answer rather than a special case. Only a pair of a few runs
+        (YOUNG_COUNT), where the name was given (_placed_for): one stray run
+        alike to it is no load."""
+        if pair.name or not self.orphan_names or pair.count < YOUNG_COUNT:
             return
         for i, orphan in enumerate(self.orphan_names):
-            if described[i].phases == pair.phases and described[i].alike(pair, noise_w):
+            if described[i].phases == pair.phases and self._placed_for(orphan, pair) and described[i].alike(pair, noise_w):
                 for m in self.signature_of(pair):
                     m.name = orphan.get("name")
                     self._touch(m.id)
@@ -8673,7 +8714,7 @@ class Fleet:
                     det._rejudge.add(det._home[pair.id])      # its device's merges are judged again (_merge_devices)
             _hint_split(det)
             det.mix_daily()                  # the groups' one-or-two tests and joins (run lifecycle)
-            det._join_signatures()             # the signatures a drifting start size cut apart (_join_neighbours)
+            det._join_signatures()             # pairs on a shared rise or fall group (_join_shared_stops / _starts)
 
     def _wait_of(self, name: str) -> float:
         """How far behind the meters inside it a meter is read: its own
@@ -9621,7 +9662,7 @@ class Fleet:
         else:
             here = self.main.device_pair(m)
             prefer = here.id if here is not None and here.name else None
-            if prefer is None and not self.main.awaited(m):
+            if prefer is None and not self.main.awaited(m, name):
                 self._meter_owns(m, name, s)
                 return
         pair = self._place(m, name, prefer)
@@ -11068,8 +11109,8 @@ class Fleet:
     def name_descriptors(self) -> List[dict]:
         """Every name, as a reset carries it (Detector.name_descriptors) - a
         meter's with its meter, whose detector alone may take it back."""
-        return self.main.name_descriptors() + [{**o, "meter": n} for n, det in sorted(self.subs.items())
-                                               for o in det.name_descriptors()]
+        return self.main.name_descriptors(self.parents) + [{**o, "meter": n} for n, det in sorted(self.subs.items())
+                                               for o in det.name_descriptors(self.parents)]
 
     def carry_names(self, descriptors: List[dict]) -> None:
         """Take names into a fresh fleet, each to its own meter's detector."""

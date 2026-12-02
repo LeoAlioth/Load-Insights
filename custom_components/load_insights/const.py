@@ -256,6 +256,7 @@ JUGGLER_NORMAL_OPTION = "tank_normal_temperature"
 JUGGLER_NORMAL_SUFFIX = "_tank_normal_temperature"
 JUGGLER_AWAY_OPTION = "tank_away_temperature"
 JUGGLER_AWAY_SUFFIX = "_tank_away_temperature"
+JUGGLER_MODE_SUFFIX = "_operating_mode"      # the load's operating-mode select
 
 # Heat nudge, shadow mode (insights/heatnudge.py; the "Heat devices" options page): a list of
 # {name, source, kind, target, target_entity, activity_entity}, read with heatnudge.parse_devices.

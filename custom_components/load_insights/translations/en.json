@@ -102,6 +102,9 @@
             "device_rate": {
                 "name": "Absorption rate"
             },
+            "device_room_model": {
+                "name": "Expected energy today"
+            },
             "named_load_rate": {
                 "name": "Absorption rate"
             },

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from homeassistant.components.energy.data import async_get_manager
 from homeassistant.components.recorder import get_instance
@@ -70,7 +70,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
     based = base_load_entities(hass, entry.entry_id)
     site = SiteModel.from_prefs((await async_get_manager(hass)).data, ignore=based)
     for energy in based:
-        for suffix in ("", "_room", "_rate"):
+        for suffix in ("", "_room", "_rate", "_room_model"):
             _forget(hass, "sensor", device_uid(entry.entry_id, energy) + suffix)
     # The state of charge is only forecastable where the Energy dashboard
     # gives a battery SOC and a capacity (or a capacity sensor is set). A site with no battery was
@@ -105,6 +105,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
     entities += [DeviceForecastSensor(coordinator, entry, d) for d in site.devices]
     entities += [DeviceRoomSensor(coordinator, entry, d) for d in site.devices]
     entities += [DeviceRateSensor(coordinator, entry, d) for d in site.devices]
+    # A room-model load's expected energy (INS-24): made once the load has the model's figures, and at
+    # setup for one made before (setup does not wait for the first refresh), so none sits unavailable
+    # on a device that never has a model
+    by_energy = {d.energy: d for d in site.devices}
+    registry = er.async_get(hass)
+    rooms = {d.energy for d in site.devices
+             if registry.async_get_entity_id("sensor", DOMAIN, device_uid(entry.entry_id, d.energy) + "_room_model")}
+    room_model_devices(coordinator.data, rooms)
+    entities += [DeviceRoomModelSensor(coordinator, entry, by_energy[e]) for e in rooms if e in by_energy]
+
+    @callback
+    def _follow_rooms() -> None:
+        add([DeviceRoomModelSensor(coordinator, entry, by_energy[e])
+             for e in room_model_devices(coordinator.data, rooms) if e in by_energy])
+
+    entry.async_on_unload(coordinator.async_add_listener(_follow_rooms))
     # Heat nudge, shadow mode: per configured heat device the COP index and the scorecard (the
     # would-nudge-now binary sensor is on the binary_sensor platform). A device taken off the
     # options page loses its entities here, so none is left unavailable in the registry.
@@ -486,6 +502,55 @@ class DeviceRoomSensor(CoordinatorEntity, SensorEntity):
     @property
     def available(self) -> bool:
         return super().available and self.native_value is not None
+
+
+def room_model_devices(data: Optional[InsightsData], known: set) -> List[str]:
+    """The devices whose room model has published its per-mode figures and which have no
+    DeviceRoomModelSensor yet; adds them to ``known``."""
+    new = [e for e, t in ((data.device_thermal or {}).items() if data is not None else ())
+           if (t or {}).get("modes") and e not in known]
+    known.update(new)
+    return new
+
+
+class DeviceRoomModelSensor(CoordinatorEntity, SensorEntity):
+    """The room model's expected energy today (INS-24): the forecast sensor's ``modes`` in a sensor of
+    its own, small enough for the recorder to keep (the forecast sensor's attributes are over its 16 KB,
+    so none of them is stored). Made only for a load that has the model's figures."""
+
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: InsightsCoordinator, entry: ConfigEntry, device) -> None:
+        super().__init__(coordinator)
+        self._energy = device.energy
+        self._attr_has_entity_name = True
+        self._attr_translation_key = "device_room_model"
+        self._attr_unique_id = device_uid(entry.entry_id, device.energy) + "_room_model"
+        self._attr_device_info = _child_device(entry, f"load_{device.label}", device.label, "Load")
+
+    def _modes(self) -> dict:
+        data: Optional[InsightsData] = self.coordinator.data
+        return (((data.device_thermal or {}).get(self._energy) or {}).get("modes") if data else None) or {}
+
+    @property
+    def native_value(self) -> Optional[float]:
+        return (self._modes().get("today_kwh") or {}).get("expected")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        m = self._modes()
+        if not m:
+            return {}
+        data: Optional[InsightsData] = self.coordinator.data
+        fc = ((data.devices or {}).get(self._energy) if data else None)
+        out = {k: m.get(k) for k in ("today_kwh", "tomorrow_kwh", "boost_share", "setpoints")}
+        # the history spread's figures beside the model's (the bench judges one against the other; the device
+        # forecast sensor's own attributes are too big for the recorder to keep)
+        out["spread_today_kwh"] = None if fc is None else round(fc.today_kwh, 2)
+        out["spread_tomorrow_kwh"] = None if fc is None else round(fc.tomorrow_kwh, 2)
+        return out
 
 
 class DeviceRateSensor(CoordinatorEntity, SensorEntity):

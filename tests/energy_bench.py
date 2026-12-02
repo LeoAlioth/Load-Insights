@@ -479,6 +479,16 @@ def _own(per_pair: dict, names) -> dict:
     return out
 
 
+def _pool(per_pair: dict, key_of) -> dict:
+    """``per_pair``'s rows summed by ``key_of(pair)`` - the signature each pair is in (BY=signature, INS-36)."""
+    out: dict = {}
+    for sid, row in per_pair.items():
+        acc = out.setdefault(key_of(sid), {"total": 0.0, "n": 0})
+        for k, v in row.items():
+            acc[k] = acc.get(k, 0) + v
+    return out
+
+
 def _rates(truth_wh: float, attributed_wh: float, correct_wh: float) -> tuple:
     """(capture, impurity) - impurity None where nothing was attributed."""
     return correct_wh / truth_wh, ((attributed_wh - correct_wh) / attributed_wh if attributed_wh else None)
@@ -686,8 +696,13 @@ def energy(site: str, folder: str, dials: list) -> dict:
     out_path = next((d[4:] for d in dials if d.startswith("OUT=")), None)
     worth = any(d == "WORTH=1" for d in dials)
     noop = next((d[5:] for d in dials if d.startswith("NOOP=")), None)
-    tag = (B._apply([d for d in dials if not d.startswith(("PLANT=", "QGATE=", "OUT=", "WORTH=", "NOOP="))])
-           + (f" QGATE={gate:g}" if gate else "") + (" WORTH=1" if worth else "") + (f" NOOP={noop}" if noop else ""))
+    # BY=signature: a load owns signatures (Pair.signature, the pairs joined on a shared group), not pairs (INS-36)
+    by = next((d[3:] for d in dials if d.startswith("BY=")), "pair")
+    if by not in ("pair", "signature"):
+        raise SystemExit(f"BY={by}: pair or signature")
+    tag = (B._apply([d for d in dials if not d.startswith(("PLANT=", "QGATE=", "OUT=", "WORTH=", "NOOP=", "BY="))])
+           + (f" QGATE={gate:g}" if gate else "") + (" WORTH=1" if worth else "") + (f" NOOP={noop}" if noop else "")
+           + (" BY=signature" if by == "signature" else ""))
     log, undo = _instrument()
     try:
         fleet, filed, _ = B._run(folder, site, _noop(noop, planted(plants)) if noop else planted(plants))
@@ -802,6 +817,23 @@ def energy(site: str, folder: str, dials: list) -> dict:
                 row[FRIDGES] = row.get(FRIDGES, 0.0) + min(sum(wh for _, wh in run_wh[id(s)]), s.energy_wh)
         return per_pair, credited, gated
     per_pair, credited, gated = attribute(group=by_group)
+
+    def sig_of(sid):
+        # the signature a pair is in: "@<sig>" for the grid meter's, "Mansarda@<sig>" for a meter's own; an
+        # evicted pair stays its own
+        x = by_id.get(sid)
+        if x is None or not x.signature:
+            return sid
+        return f"{sid.split('#')[0] if isinstance(sid, str) else ''}@{x.signature}"
+    for sid in list(by_id):
+        key = sig_of(sid)
+        if key != sid and (key not in by_id or by_id[key].count < by_id[sid].count):
+            by_id[key] = by_id[sid]               # the signature printed as its largest pair
+    per_sig = _pool(per_pair, sig_of)
+    pooled = (lambda pp: _pool(pp, sig_of)) if by == "signature" else (lambda pp: pp)
+    by_pair, per_pair = per_pair, pooled(per_pair)
+    if by == "signature":
+        sids = [sig_of(sid) for sid in sids]
     # a meter of EXTRA_SUBS is scored from its first reading - Home's fan and
     # blinds from 22 Sep; the fridges over the sessions credited a run the
     # finder found - it finds about half of them (2026-10-02: 46 of the 126
@@ -832,7 +864,8 @@ def energy(site: str, folder: str, dials: list) -> dict:
         return 0
     for tab in res["tables"].values():
         for n, g in tab["loads"].items():
-            g["pairs90"] = n90([r[n] for r in per_pair.values() if r.get(n, 0.0) > 0])
+            g["pairs90"] = n90([r[n] for r in by_pair.values() if r.get(n, 0.0) > 0])
+            g["sigs90"] = n90([r[n] for r in per_sig.values() if r.get(n, 0.0) > 0])
             g["groups90"] = n90(list(by_group.get(n, {}).values()))
     res["groups"] = len(det.edges), sum(c.joined is None for c in det.edges)
     own = res["owners"]["devices"]
@@ -884,7 +917,7 @@ def _print_run(res: dict, per_pair: dict, by_id: dict) -> None:
                           key=lambda x: x[0], reverse=True)[:3]   # ids mix numbers and "gone N"
             went_s = " ".join(f"#{sid}:{e/1000:.2f}kWh={e/row['total']:.0%}of{row['n']}" for e, sid, row in went)
             print(f"  {'':{len(k) + 1}s} {name:20s} {g['truth_kwh']:9.2f} {g['floor_kwh']:9.2f} {g['attributed_kwh']:10.2f} "
-                  f"{g['correct_kwh']:9.2f} {_pct(g['capture']):>7s} {_pct(g['impurity']):>8s}  90%-in {g.get('pairs90')}p/{g.get('groups90')}g  {pairs}   {went_s}")
+                  f"{g['correct_kwh']:9.2f} {_pct(g['capture']):>7s} {_pct(g['impurity']):>8s}  90%-in {g.get('pairs90')}p/{g.get('sigs90')}s/{g.get('groups90')}g  {pairs}   {went_s}")
         print(f"  {'':{len(k) + 1}s} {'all':20s} {tab['truth_kwh']:9.2f} {'':9s} {tab['attributed_kwh']:10.2f} "
               f"{tab['attributed_kwh'] - tab['wrong_kwh']:9.2f} {_pct(tab['capture']):>7s} {_pct(tab['impurity']):>8s}"
               f"   capture weighted by energy, impurity pooled")
@@ -1108,7 +1141,7 @@ def card(args: list) -> None:
                     row += f" {vals[0]:>20s} {vals[1]:>20s} {_pct(sh[0]) + '/' + _pct(sh[1]):>11s}"
                     if t:
                         g6 = six["loads"].get(name) or {}
-                        row += f" {str(g6.get('pairs90')) + 'p/' + str(g6.get('groups90')) + 'g':>9s}"
+                        row += f" {str(g6.get('pairs90')) + 'p/' + str(g6.get('sigs90')) + 's/' + str(g6.get('groups90')) + 'g':>12s}"
                 lines.append(row)
         if first["rest"]:
             r = first["rest"]

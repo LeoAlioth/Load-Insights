@@ -139,6 +139,12 @@ attributed to it, 9 rightly):
 - **capture** = energy rightly attributed to the load / its measured energy - 9 / 10 = 90 %
 - **impurity** = energy wrongly attributed to it / all attributed to it - 0.5 / 9.5 = 5.3 %
 
+Ownership is decided per pair by default (`BY=pair`); `BY=signature` pools a
+signature's pairs first (meter and grid pairs apart, evicted pairs alone) and
+is how a signature-level change (INS-36's joins) shows on the card. Each load
+prints `pairs90p/sigs90s/groups90g`: how many pairs / signatures / groups hold
+90 % of its credited energy (2026-12-02).
+
 Measured energy is the meter's above its idle floor (the level it holds a
 tenth of the time, by time; the floor's kWh is printed beside it). Attributed:
 every session in a signature the load owns - holds >= 50 % of its energy, the

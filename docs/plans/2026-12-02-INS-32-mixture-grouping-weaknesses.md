@@ -14,6 +14,10 @@ Planning only (2026-12-02). Nothing here is built.
 
 ## Owner decisions
 
+**Decided 2026-12-02 (the owner):** 1 yes (join unless co-ran above chance or a valley deeper than count noise; reach on both piles' robust spread; BIC stays for the split). 2 yes (measure with the daily pass first, task 4 only if it fails). 3 yes, the join stays within one key (phase pattern, direction, owner meter) - **but the input state is not a hard cut-off**: two neighbours that differ only in input state may join when nothing else separates them (no co-running, no valley). Test to add in task 2: `test_neighbours_differing_only_in_input_state_can_join`. Note: the INS-41 replay found Talno gretje's starts in one group (423 of 446); the four groups of 2026-10-30 were the live library's, so task 2's case is the evenly wandering loads and the Talno gain is mostly INS-36's.
+
+The options as first written:
+
 1. **What joins two neighbouring groups: a Gaussian BIC, or "no evidence of two devices"?** The run-lifecycle draft says keep steps together until there is evidence of two devices - a valley deeper than count noise explains, or overlap. *Recommend:* the draft's rule for the join: two neighbours of one key join unless (a) they co-ran above chance (`_co_evidence`, cannot-link) or (b) the steps of both, binned at the floor width, show a valley between the centres deeper than Poisson count noise at `ABOVE_CHANCE_ODDS` (the existing count rule, no new constant). The reach test becomes `gap <= MIX_JOIN_WIDTHS x robust_sd(both groups' steps)` instead of each group's own width. The BIC stays for the split.
 2. **Weakness 2: fix, or accept once measured with the daily pass?** *Recommend:* measure first (task 1). If the daily joins bring every draw under the density's 17, close it as handled. If not, bench the TODO's other idea (a group's width from all its steps, a running Welford sum, instead of `recent`) and keep it only on a card win.
 3. **Group key unchanged?** The join stays within one key (phase pattern, direction, owner meter, input state). *Recommend:* yes; widening the key belongs to INS-41's analysis, not here.

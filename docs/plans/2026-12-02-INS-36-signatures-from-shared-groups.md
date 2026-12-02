@@ -22,6 +22,14 @@ Joins run where the daily rewrite runs (`Fleet._repair` -> `det._join_signatures
 
 ## Owner decisions
 
+**Decided 2026-12-02 (the owner):**
+1. Shared rise join: the recommended conditions (loose likeness, overlap rule, stop-side watts alike, partner evidence), with a rise tolerance of about **twice the switch-off (fall) group's range**; bench it, sweep around that.
+2. Names stop joining from now on; stored signatures stay as they are (no split pass).
+3. `_join_neighbours` is **dropped** - it has been dead since the pairs were re-keyed (its `cluster(home)` lookup always returns None, INS-41 analysis), so no bench result ever had it.
+4. The length split never blocks a join (`_join`'s `takes_len` refusal goes); it may still separate a load's runs. Guards stay: overlap rule, the 4x length check, size likeness. This carries the INS-41 fix (prototype: Talno gretje's main signature 47 % -> 83 % of 12.94 kWh); INS-41 itself keeps only the stop sizes skewed by concurrent small loads and the sub-meter library eviction.
+
+The options as first written:
+
 1. **A shared rise group is weaker evidence than a shared fall group. Same loose test, or stricter?** Rise groups are wide on purpose (the hidrofor's is ~51 W to hold its inrush), and a start group can hold another load's starts (Hidrofor's 960-1056 W surge starts beside a 1 kW heater, the guard at ~5910). *Recommend:* the same `_loosely_alike` plus the overlap rule, but per-phase watts compared on the **stop** side (the pairs' learned stop/start ratio x start), and the pair must close on its partner fall group above chance (`partner_evidence`), not merely share the rise. One extra condition, no new dial beyond the bench sweep of `JOIN_POWER_FACTOR` (1.25 / 1.5).
 2. **Name-joining goes: also split what names already joined?** *Recommend:* stop joining on a name from now on; leave stored signatures as they are (no split pass, no generation bump). The energy per name is unchanged either way, since named loads are keyed by name.
 3. **`_join_neighbours` (start groups side by side): keep, or let the grouping do it?** It is a group-level join made at signature level. *Recommend:* keep it until INS-32 task 2 (a join test on the piles' full spread) lands, then bench it off; drop it if the kiln stays one family by name and its signatures stay at most two.

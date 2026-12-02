@@ -15,6 +15,10 @@ Planning only (2026-12-02). Nothing here is built.
 
 ## Owner decisions still open
 
+**Decided 2026-12-02 (the owner):** 1 yes - build after INS-36 tasks 1 and 3, not after INS-9. 2 yes, the band is `max(3 x the named fridge's power_mad, the phase's noise)` - **but the owner is unsure about a hard 10 % ceiling**: the bench sweeps the ceiling (10 / 15 / 20 % and none) and reports right / wrong joins and kWh per setting; the winner ships as the default, per the dial rule. 3 yes (non-overlap over the 3 hysteresis days with >= 10 runs; a piece fitting two named fridges joins neither; Kozolec's fridges are the main false-join test).
+
+The options as first written:
+
 1. **Order: INS-9 is now deferred (parked). Still wait for it?** *Recommend:* no - build after INS-36 tasks 1 and 3 instead (score by signature; families only by name), since a join here is a name, and INS-36 is what makes a name a family and nothing more.
 2. **How close in watts?** The entry says "about 10 %"; the repo rule says measure it. *Recommend:* within `max(3 x the named fridge's power_mad, the phase's noise)` and never beyond 10 % of its watts - the named fridge's own spread decides, 10 % is the ceiling (a judgement of what to show, not of the instrument).
 3. **Overlap evidence over how many days, and Kozolec's two fridges?** Two fridges of similar size that rarely run at once would pass every test. *Recommend:* the non-overlap must hold over the same 3 days the hysteresis counts, with at least `FRIDGE_MIN_RUNS / 4` (10) runs of the fragment in them; and a fragment that is a candidate for two named fridges joins neither (ambiguous = no join). Kozolec's fridges become the bench's main false-join test.

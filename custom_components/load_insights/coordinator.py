@@ -34,6 +34,7 @@ from .const import (
     JUGGLER_BOOST_OPTION,
     JUGGLER_AWAY_OPTION,
     JUGGLER_AWAY_SUFFIX,
+    JUGGLER_MODE_SUFFIX,
     JUGGLER_BOOST_SUFFIX,
     JUGGLER_NORMAL_OPTION,
     JUGGLER_NORMAL_SUFFIX,
@@ -80,7 +81,7 @@ from .const import (
 )
 from .insights.calendars import CalendarSignals
 from .insights.inputs import LOAD_PREFIX, label_history, own_scoped, project, scoped, usable
-from .insights.covariates import interpolate_hourly
+from .insights.covariates import interpolate_hourly, with_current_point
 from .insights.detect import site_topology
 from .insights import heatnudge, snow
 from .insights.grid import GridForecast, build as build_grid
@@ -475,7 +476,8 @@ class InsightsCoordinator(DataUpdateCoordinator):
             plan = dict(self._plan_last)
         device_room = {d.energy: room_from_series(series.get(d.energy, ()), now) for d in site.devices}
         try:
-            device_thermal = await self._thermal_rooms(site, series, now, start, opts, temps_hist, temps_fc, sun, pv_raw)
+            device_thermal = await self._thermal_rooms(site, series, now, start, opts, temps_hist,
+                                                      heatnudge.station_forecast(temps_fc, t_bias), sun, pv_raw)
         except Exception:  # noqa: BLE001 - the history ceilings stand, the forecasts go on
             _LOGGER.exception("Thermal room reading failed; keeping the history ceilings")
             device_thermal = {}
@@ -1105,7 +1107,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
                                                     sun.get(floor_hour(now).timestamp()) if model.sun_gain is not None else None)
                     if room is not None:
                         modes = self._room_modes(entry, model, boost, rate, outdoor, outdoor_fc, sun, sun_fc,
-                                                 registry, m_targets, now)
+                                                 registry, m_targets, m_temps, now)
                         note(f"room model: C {model.c_kwh_per_k:.2f} kWh/K, UA {model.ua_w_per_k:.0f} W/K, "
                                                   f"G {model.g_w:.0f} W from {model.hours} hours")
                         out[sid] = {"room": room, "source": "room_model", "kind": kind.name,
@@ -1133,11 +1135,11 @@ class InsightsCoordinator(DataUpdateCoordinator):
                             "temperature": current, "boost": boost}
         return out
 
-    def _room_modes(self, entry, model, boost, rate, outdoor, outdoor_fc, sun, sun_fc, registry, targets, now) -> Optional[dict]:
+    def _room_modes(self, entry, model, boost, rate, outdoor, outdoor_fc, sun, sun_fc, registry, targets, room_temps, now) -> Optional[dict]:
         """The room's energy today and tomorrow at each mode's setpoint (Load Juggler's away, normal
-        and boost temperatures), and the expected figure between normal and boost, weighted by the share
-        of recorded hours the thermostat's target sat at boost (0.5 until there are hours to say).
-        A mode is only a setpoint, so the model needs nothing more (INS-24, spec section 9)."""
+        and boost temperatures), and the expected figure: the base mode's (the load's operating mode: Freeze
+        Protection is away, Normal and Solar Priority are normal) weighted against boost by the share of all
+        hours at boost in the last week (roommodel.modes_figures). A mode is only a setpoint (INS-24, spec section 9)."""
         def number(suffix, option):
             value = None
             for ent in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -1156,18 +1158,18 @@ class InsightsCoordinator(DataUpdateCoordinator):
         today = datetime.combine(now.date(), datetime.min.time(), tzinfo=tz)
         days = [(today.timestamp(), (today + timedelta(days=1)).timestamp()),
                 ((today + timedelta(days=1)).timestamp(), (today + timedelta(days=2)).timestamp())]
-        # the hours that passed come from the sensor, the rest from the forecast
-        temps_all = {**outdoor_fc, **outdoor}
-        sun_all = {**{k: v / 1000.0 for k, v in sun_fc.items()}, **sun}     # the sun forecast is in Wh
-        per = roommodel.daily_by_mode(model, setpoints, temps_all, rate * 1000.0, days, sun_all)
-        share = roommodel.boost_share(targets, setpoints["normal"], boost)
-        out = {"setpoints": setpoints, "boost_share": round(share, 2), "today_kwh": {}, "tomorrow_kwh": {}}
-        for i, key in enumerate(("today_kwh", "tomorrow_kwh")):
-            for name in setpoints:
-                out[key][name] = per[name][i]
-            lo, hi = per["normal"][i], per["boost"][i]
-            out[key]["expected"] = None if lo is None or hi is None else round(lo + share * (hi - lo), 2)
-        return out
+        # today starts from the room's temperature at midnight (above its setpoint it coasts first); tomorrow's is unknown
+        t_start = [room_temps.get(today.timestamp()), None]
+        return roommodel.modes_figures(model, setpoints, rate * 1000.0, outdoor, outdoor_fc, sun, sun_fc, targets,
+                                       days, floor_hour(now).timestamp(), self._operating_mode(entry, registry), t_start)
+
+    def _operating_mode(self, entry, registry) -> Optional[str]:
+        """The Load Juggler load's operating mode (its select.*_operating_mode entity), None when unreadable."""
+        for ent in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if ent.domain == "select" and (ent.unique_id or "").endswith(JUGGLER_MODE_SUFFIX):
+                st = self.hass.states.get(ent.entity_id)
+                return st.state if st is not None else None
+        return None
 
     async def _hourly_attribute(self, entity_id: str, attribute: str, start: datetime,
                                 end: datetime) -> Dict[float, float]:
@@ -1287,6 +1289,12 @@ class InsightsCoordinator(DataUpdateCoordinator):
                 break
         if not points:
             return {}
+        # the hourly forecast starts at the next hour: the entity's current reading stands for the hour under way
+        try:
+            current = _to_c(float(state.attributes["temperature"]), unit) if state else None
+        except (KeyError, TypeError, ValueError):
+            current = None
+        points = with_current_point(points, current, floor_hour(now).timestamp())
         keys = [b.timestamp() for b in hour_buckets(floor_hour(now), HORIZON_HOURS)]
         return interpolate_hourly(points, keys)
 

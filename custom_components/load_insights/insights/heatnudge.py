@@ -407,6 +407,15 @@ def correct_temperatures(sensor: Dict[float, float], reference: Dict[float, floa
     return temps, basis
 
 
+def station_forecast(forecast: Dict[float, float], bias: Optional[dict]) -> Dict[float, float]:
+    """``forecast`` on the station's scale, for a model fitted on the station (INS-24 room model): when a bias
+    was learned the forecast is shifted by its offset. ``correct_temperatures`` already does that unless the
+    sensor is trusted in every hour (the heat nudge's benched choice); then it is added here, once."""
+    if not bias or not bias.get("learned") or len(bias.get("trusted") or ()) < 24:
+        return forecast
+    return {k: v + bias["offset"] for k, v in forecast.items()}
+
+
 def corrected_series(sensor: Dict[float, float], reference: Dict[float, float], forecast: Dict[float, float],
                      now: float, night: set) -> Tuple[Dict[float, float], Dict[float, float], Dict[float, str], dict]:
     """The one outdoor temperature every consumer reads (the heat nudge, INS-15's temperature

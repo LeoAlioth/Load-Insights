@@ -102,6 +102,9 @@
             "device_rate": {
                 "name": "Moč sprejema"
             },
+            "device_room_model": {
+                "name": "Pričakovana energija danes"
+            },
             "named_load_rate": {
                 "name": "Moč sprejema"
             },

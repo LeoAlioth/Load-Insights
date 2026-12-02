@@ -380,5 +380,15 @@ def test_a_weather_entity_alone_is_its_own_past():
     assert "half = bool(data.temperature_entity) and not data.weather_entity" in rep
 
 
+def test_the_room_model_forecast_gets_the_station_offset_once():
+    fc = {10.0: 4.0, 11.0: 5.0}
+    learned = {"learned": True, "offset": 1.28, "trusted": list(range(24))}        # trusted everywhere: forecast not yet shifted
+    assert H.station_forecast(fc, learned) == {10.0: 5.28, 11.0: 6.28}
+    shifted = {"learned": True, "offset": 1.28, "trusted": [0, 1, 2]}              # corrected_series already added it
+    assert H.station_forecast(fc, shifted) == fc
+    assert H.station_forecast(fc, {"learned": False, "offset": 0.0, "trusted": []}) == fc
+    assert H.station_forecast(fc, None) == fc
+
+
 if __name__ == "__main__":
     run_main(globals())

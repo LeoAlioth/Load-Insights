@@ -15,6 +15,10 @@ Planning only (2026-12-02). The model is built and live; nothing is rebuilt here
 
 ## Owner decisions
 
+**Decided 2026-12-02 (the owner):** 1 yes - the plan takes the model's expected daily energy after two weeks of live days, if its MAE is not really worse than the spread's. 2 **no second sensor will be added**: bench D is dropped, not left open. 3 yes - the tank (spec section 10) and the SOC range (spec 9) become their own deferred entries; INS-24 closes on rooms.
+
+The options as first written:
+
 1. **Does the model's expected daily energy replace the history spread in the SOC plan now?** Forecasting is parked except INS-42; this is the one piece of INS-24 that changes the plan's numbers. *Recommend:* yes, but only after task 1 has two weeks of live days and its MAE is not really worse than the spread's - it is what the spec agreed and the plan already reads per-load series.
 2. **The second sensor at table height (bench D): still planned, and when?** *Recommend:* keep D open but do not block closing INS-24 on it; G's height bias does not touch UA, which the daily energy leans on most.
 3. **The tank and the SOC range: split off?** *Recommend:* move both to their own deferred entries (tank: INS-24's section 10, benched on Kozolec's boiler; range: spec 9's follow-up) and close INS-24 on rooms.

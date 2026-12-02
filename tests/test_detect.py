@@ -2848,6 +2848,15 @@ def _session(start, watts, dur, phase="a"):
     return {phase: rows}, t
 
 
+def _sessions(start, watts, dur, n=D.YOUNG_COUNT):
+    """``n`` such runs back to back: what a carried name waits for before it goes back (_reclaim, INS-36 5a)."""
+    rows, t = [], start
+    for _ in range(n):
+        got, t = _session(t, watts, dur)
+        rows += got["a"]
+    return {"a": rows}, t
+
+
 def test_a_name_outlives_the_library_it_was_written_on():
     """Naming a load is the one thing in the library the user put there. A
     reset re-learns everything else from history in minutes; it must not take
@@ -2868,7 +2877,7 @@ def test_a_name_outlives_the_library_it_was_written_on():
     # the library is thrown away and learned again from the same history
     fresh = D.Detector()
     fresh.orphan_names = orphans
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     fresh.process(samples, now_ts=t2)
     assert [s.name for s in fresh.pairs] == ["Kiln"], [s.name for s in fresh.pairs]
     assert fresh.orphan_names == [], "the name was handed back, so it is no longer waiting"
@@ -2943,14 +2952,14 @@ def test_a_rebuilt_library_gets_its_names_back():
     counts only what it gains (named.carry_reading), so it neither steps
     down nor counts the ten days twice."""
     det = D.Detector()
-    samples, t = _session(T0, 2000.0, 600.0)
+    samples, t = _sessions(T0, 2000.0, 600.0)
     det.process(samples, now_ts=t)
     assert det.rename(det.pairs[0].id, "Kompresor")
     carried = det.name_descriptors()
     fresh = D.Detector()
     fresh.carry_names(carried)
     assert fresh.energy_by_name() == {}
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     fresh.process(samples, now_ts=t2)
     assert [s.name for s in fresh.pairs] == ["Kompresor"]
     assert round(fresh.energy_by_name()["Kompresor"]) == round(det.energy_by_name()["Kompresor"])
@@ -2983,7 +2992,7 @@ def test_a_reset_on_a_reset_keeps_the_names_still_waiting():
     first = D.Detector()
     first.carry_names(det.name_descriptors() + [{"name": "Kiln", "phases": "ac", "power": {"a": 2985.0, "c": 2937.0},
                                                  "duration_s": 23.0, "pf": 0.96}])
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     first.process(samples, now_ts=t2)                   # the compressor runs; the kiln does not
     assert [s.name for s in first.pairs] == ["Kompresor"]
     second = D.Detector()
@@ -3024,7 +3033,7 @@ def test_a_generation_bump_keeps_names():
     fresh = D.Detector()                        # what `raw = {}` leaves behind
     fresh.carry_names(orphans)
 
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     fresh.process(samples, now_ts=t2)
     assert [x.name for x in fresh.pairs] == ["Kiln"]
     assert fresh.orphan_names == []
@@ -3817,7 +3826,7 @@ def test_a_signature_is_named_as_a_whole_and_survives_a_store():
     assert back.next_signature == det.next_signature
 
 
-def test_a_library_stored_without_signatures_gets_them_and_one_name_is_one_signature():
+def test_a_library_stored_without_signatures_gets_them_and_one_name_is_a_family():
     fleet = _fridge_through_a_washer(3)
     det = fleet.main
     big = max(det.pairs, key=lambda x: x.count)
@@ -3830,24 +3839,23 @@ def test_a_library_stored_without_signatures_gets_them_and_one_name_is_one_signa
         x.pop("family", None)
     back = D.Detector.from_dict(stored)
     assert all(x.signature for x in back.pairs)
-    assert len({x.signature for x in back.pairs if x.name == "Fridge"}) == 1
+    # the name no longer joins them (INS-36): two signatures, one family by the name
+    assert len({x.signature for x in back.pairs if x.name == "Fridge"}) == 2
+    assert sorted(back.names()["Fridge"]) == sorted([big.id, 999])
 
 
-def _drifting_kiln(sizes, noise=30.0):
-    """A detector whose two-phase kiln start is cut into one start cluster per size in ``sizes``, each with a
-    pair of its own on the phase set, the way a drifting start size is cut (Home's kiln, 2026-10-26)."""
+def test_two_signatures_named_alike_stay_two_signatures_one_family():
+    """Only a name makes a family, and a name never joins signatures (INS-36, the owner 2026-11-02 / 12-02): two
+    alike pairs of two devices, both wearing "Fridge", keep a signature each; the name lists both."""
     det = D.Detector()
-    for ph in "ac":
-        det.phases[ph] = D.PhaseState()
-        det.phases[ph].noise = noise
-    for i, w in enumerate(sizes, 1):
-        det.edges.append(D.StepGroup(id=i, phase="ac", up=True, watts=w, count=40.0, watts_mad=60.0))
-        det.pairs.append(D.Pair(id=100 + i, phases="ac", power={"a": w / 2, "c": w / 2 - 50}, duration_s=45.0,
-                                          pf=None, count=20, first_seen=T0, last_seen=T0))
-        det.pair_home[str(i)] = {100 + i: 20.0}
+    det.phases["a"] = D.PhaseState()
+    for i in (1, 2):
+        det.pairs.append(_pair(i, 120.0, dur=600.0, count=20, name="Fridge"))
+        det.pair_home[str(-(i * D.PAIR_ID_BASE + 10 + i))] = {i: 20.0}
     det._votes = None
     det._assign_signatures()
-    return det
+    assert det.pairs[0].signature != det.pairs[1].signature
+    assert det.names() == {"Fridge": [1, 2]}
 
 
 def _kiln_pulsing_fast(c_lag_s):
@@ -3880,24 +3888,6 @@ def test_the_legs_of_one_pulse_stamped_a_millisecond_apart_stop_together():
     pulse shorter than the sustain, and every later pulse of it ran on as one."""
     runs = _kiln_pulsing_fast(0.001)
     assert runs["ac"] >= 55 and runs["a"] + runs["c"] <= 3, runs
-
-
-def test_signatures_of_neighbouring_start_clusters_with_alike_pairs_are_one():
-    det = _drifting_kiln([5764.0, 5837.0, 5914.0, 6039.0])
-    assert len({x.signature for x in det.pairs}) == 1, [x.signature for x in det.pairs]
-    det.rename(101, "Kiln")
-    assert {x.name for x in det.pairs} == {"Kiln"}
-
-
-def test_signatures_of_start_clusters_further_apart_than_their_spread_stay_apart():
-    det = _drifting_kiln([5764.0, 6400.0])
-    assert len({x.signature for x in det.pairs}) == 2
-
-
-def test_a_start_too_small_for_its_noise_does_not_join_signatures():
-    """Steps a few noises tall: every cluster's spread reaches every look-alike, and nothing may be called one."""
-    det = _drifting_kiln([5764.0, 5837.0], noise=400.0)
-    assert len({x.signature for x in det.pairs}) == 2
 
 
 def test_an_all_day_load_born_in_a_rare_value_goes_back_to_its_twin():
@@ -5279,6 +5269,45 @@ def test_a_named_grid_twin_holding_one_stray_run_does_not_hide_a_meters_load():
     assert ("Hiša", kw.id) not in offered()            # a twin with most of its runs: that named load already
 
 
+def _carried(where):
+    """A fresh _tree_fleet whose grid carries the name "Le Hottie" over a reset, described as the 1 kW load and given
+    ``where`` (INS-29 leftover, INS-36 5a: Sušilna's heater run on grid #628 took Le Hottie, given on Mansarda)."""
+    f = D.Fleet()
+    f.wait_cap_s = D.METER_WAIT_CAP_S
+    f.main.carry_names([{"name": "Le Hottie", "phases": "a", "power": {"a": 1000.0}, "duration_s": 600.0, "pf": None,
+                         "where": where}])
+    return _tree_fleet(12, f)
+
+
+def test_a_carried_name_does_not_take_a_run_its_meter_owns():
+    f = _carried("Mansarda")
+    assert not _kw(f.main), [(x.id, x.power, x.count, x.name) for x in _kw(f.main)]   # the runs stay Hiša's
+    assert not any(x.name for x in f.main.pairs) and [o["name"] for o in f.main.orphan_names] == ["Le Hottie"]
+    f = _carried("Hiša")                  # given where the run's meter is: the grid keeps the runs for the name
+    assert _kw(f.main) and all(x.locations == {"Hiša": x.count} for x in _kw(f.main))
+
+
+def test_a_carried_name_waits_for_a_pair_of_a_few_runs():
+    """One stray run is no load: a carried name goes back only to a pair of YOUNG_COUNT runs or more."""
+    det = D.Detector()
+    det.carry_names([{"name": "Kettle", "phases": "a", "power": {"a": 2000.0}, "duration_s": 120.0, "pf": None,
+                      "where": "main"}])
+    rows = series(4 * 3600, lambda s: 2000.0 if (s % 3600.0) >= 600.0 and (s % 3600.0) < 720.0 else 0.0)
+    det.process({"a": [r for r in rows if r[0] < T0 + 3600.0]}, now_ts=T0 + 3600.0)
+    assert [x.count for x in det.pairs] == [1] and not det.pairs[0].name
+    det.process({"a": [r for r in rows if T0 + 3600.0 <= r[0] < T0 + 2 * 3600.0]}, now_ts=T0 + 2 * 3600.0)
+    assert [(x.count, x.name) for x in det.pairs] == [(2, None)], [(x.count, x.name) for x in det.pairs]
+    det.process({"a": [r for r in rows if r[0] >= T0 + 2 * 3600.0]}, now_ts=T0 + 4 * 3600.0)
+    assert [(x.count, x.name) for x in det.pairs] == [(4, "Kettle")], [(x.count, x.name) for x in det.pairs]
+
+
+def test_a_named_pair_carries_where_it_was_given():
+    f = _tree_fleet()
+    pair = max(f.main.pairs, key=lambda x: x.count)
+    pair.name, pair.locations = "Boiler", {"Hiša": pair.count}
+    assert [d.get("where") for d in f.name_descriptors() if d["name"] == "Boiler"] == ["Hiša"]
+
+
 def test_a_load_inside_a_circuit_is_the_circuits_own_and_is_named_there():
     """Mansarda's fridge and freezer (2026-10-03: "if a same load is
     detected by both meters, shouldn't the reading collapse into a single
@@ -5543,7 +5572,11 @@ def test_a_name_given_on_the_grid_stays_on_the_grid():
     f.carry_names([{"name": "Bojler", "phases": "a", "power": {"a": 1000.0}, "duration_s": 600.0, "pf": None}])
     _tree_fleet(f=f)
     kw = _kw(f.main)
-    assert len(kw) == 1 and kw[0].name == "Bojler" and kw[0].count >= 4, [(x.id, x.name, x.count) for x in kw]
+    named = [x for x in kw if x.name == "Bojler"]
+    # the name waits for a pair of YOUNG_COUNT runs (INS-36 5a): the runs kept for it before then may leave a
+    # younger pair beside it
+    assert len(named) == 1 and named[0].count >= 4, [(x.id, x.name, x.count) for x in kw]
+    assert all(x.count < D.YOUNG_COUNT for x in kw if not x.name), [(x.id, x.name, x.count) for x in kw]
     assert not f.main.orphan_names
     his = _kw(f.subs["Hiša"])
     groups = f.namable(lambda m: m == "Blaž PC", 2, 50.0)
@@ -7259,6 +7292,70 @@ def test_pairs_of_a_few_tens_of_watts_are_not_joined_on_a_shared_stop():
     det = _stop_shared((1, 9, 0.93, 150.0), (2, 9, 0.93, 150.0), watts=35.0)
     det._join_shared_stops()
     assert len({s.signature for s in det.pairs}) == 2
+
+
+def _rise_shared(*pairs, evidence=1.0):
+    """A detector with one pair per ``(stop group, stop/start ratio, start W, runs)``, all opening on rise group 1,
+    each its own signature, every stop group 3 W in spread and a partner of the rise (``evidence``) at that ratio:
+    Home's old upright freezer, which starts well above where it stops."""
+    det = D.Detector()
+    det.phases["a"] = D.PhaseState()
+    det._votes = {}
+    ratio = {}
+    for i, (stop, r, watts, runs) in enumerate(pairs, 1):
+        det.edges.append(D.StepGroup(id=stop, phase="a", up=False, watts=watts * r, count=40.0, watts_mad=3.0))
+        pair = _pair(i, watts, dur=900.0, count=10, pf=0.8, runs=list(runs))
+        pair.signature = det._new_signature()
+        det.pairs.append(pair)
+        det._votes[i] = {-(1 * D.PAIR_ID_BASE + stop): 10.0}
+        ratio[stop] = r
+    det.partner_evidence = lambda rise, fall: evidence
+    det.pair_ratio = lambda rise, fall: (math.log(ratio[fall]), 0.02)
+    return det
+
+
+def test_pairs_opening_on_one_rise_group_are_one_signature():
+    """One start, two stop groups of a load whose stop sits lower (Home's old upright freezer): one signature."""
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.77, 153.0, [(2000.0, 2900.0)]))
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 1
+
+
+def test_pairs_on_one_rise_group_that_ran_at_once_stay_apart():
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0), (3000.0, 3900.0)]),
+                       (9, 0.77, 153.0, [(100.0, 1000.0), (3100.0, 4000.0)]))
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 2
+
+
+def test_a_shared_rise_group_with_a_different_stop_size_does_not_join():
+    """A wide rise group holding two loads' starts (the hidrofor's surge starts beside a 1 kW heater): their stops
+    differ by more than JOIN_POWER_FACTOR, so they are two loads."""
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.50, 153.0, [(2000.0, 2900.0)]))
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 2
+
+
+def test_a_shared_rise_group_joins_only_pairs_whose_stop_is_its_partner():
+    """Sharing a rise is weak evidence: each pair must close on a fall group that comes above chance while the rise
+    runs (partner_evidence), and the two rises must lie within JOIN_RISE_RANGES of the fall group's range."""
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.77, 153.0, [(2000.0, 2900.0)]), evidence=0.0)
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 2
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.77, 190.0, [(2000.0, 2900.0)]))
+    det._join_shared_starts()             # 40 W apart, the falls' range ~12 W
+    assert len({s.signature for s in det.pairs}) == 2
+
+
+def test_a_length_split_never_blocks_a_signature_join():
+    """The daily rewrite's length split may separate a load's runs into pairs; it never keeps their signatures
+    apart (INS-36 decision 4; INS-41: Hiša's Talno gretje 47 -> 83 % in its main signature)."""
+    det = _stop_shared((1, 9, 0.93, 150.0), (2, 9, 0.93, 400.0))
+    det.pairs[0].split_s = 250.0
+    det.pairs[0].split_side = -1
+    assert not det.pairs[0].takes_len(400.0)
+    det._join_shared_stops()
+    assert len({s.signature for s in det.pairs}) == 1
 
 
 if __name__ == "__main__":
