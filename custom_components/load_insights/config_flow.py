@@ -11,6 +11,7 @@ from typing import Any, Optional
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components.energy.data import async_get_manager
+from homeassistant.components.energy.websocket_api import async_get_energy_platforms
 from homeassistant.core import callback
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er, floor_registry as fr, selector
 
@@ -25,6 +26,11 @@ from .const import (
     CONF_PLAN_MINIMUM_CAP,
     CONF_PLAN_PRODUCTION_SCALE,
     CONF_PLAN_SPREAD,
+    CONF_SOLAR_CORRECTION,
+    CONF_SOLAR_DEFAULT_TILT,
+    CONF_SOLAR_LIMIT_ENTITIES,
+    CONF_SOLAR_RAW_ENTRIES,
+    SOLAR_DEFAULTS,
     PLAN_DEFAULTS,
     PLAN_SENSORS,
     PLAN_WEIGHTS,
@@ -471,8 +477,8 @@ class LoadInsightsOptionsFlow(SectionedFlowMixin, config_entries.OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         return self.async_show_menu(
             step_id="init",
-            menu_options=["overview", "inputs", "input_links", "suggested_inputs", "plan", "heat", "detection", "grid",
-                          "inverters", "naming"],
+            menu_options=["overview", "inputs", "input_links", "suggested_inputs", "plan", "solar", "heat", "detection",
+                          "grid", "inverters", "naming"],
         )
 
     async def async_step_overview(self, user_input: dict[str, Any] | None = None):
@@ -951,6 +957,37 @@ class LoadInsightsOptionsFlow(SectionedFlowMixin, config_entries.OptionsFlow):
         devices = {d.energy: d.label for d in SiteModel.from_prefs(manager.data).devices}
         return self.async_show_form(
             step_id="plan", data_schema=vol.Schema(_plan_schema(dict(self.config_entry.options), devices)))
+
+    async def async_step_solar(self, user_input: dict[str, Any] | None = None):
+        """The corrected solar forecast (insights/snow.py): on or off, which forecast entries it starts
+        from, the entities that say the PV is being limited, and the tilt for an entry without one. Every
+        other page's options are carried over whole."""
+        own = {CONF_SOLAR_CORRECTION, CONF_SOLAR_RAW_ENTRIES, CONF_SOLAR_LIMIT_ENTITIES, CONF_SOLAR_DEFAULT_TILT}
+        if user_input is not None:
+            keep = {k: v for k, v in self.config_entry.options.items() if k not in own}
+            return self.async_create_entry(data={**keep, **{
+                k: v for k, v in user_input.items() if k in own and (v or v is False or v == 0)}})
+        current = dict(self.config_entry.options)
+        try:
+            platforms = await async_get_energy_platforms(self.hass)
+        except Exception:  # noqa: BLE001 - the page still opens, with no entries to pick
+            platforms = {}
+        entries = [e for e in self.hass.config_entries.async_entries()
+                   if e.domain in platforms and e.entry_id != self.config_entry.entry_id]
+        schema = {
+            vol.Optional(CONF_SOLAR_CORRECTION, default=bool(current.get(
+                CONF_SOLAR_CORRECTION, SOLAR_DEFAULTS[CONF_SOLAR_CORRECTION]))): selector.BooleanSelector(),
+            vol.Optional(CONF_SOLAR_RAW_ENTRIES, description={"suggested_value": [
+                i for i in current.get(CONF_SOLAR_RAW_ENTRIES) or [] if any(e.entry_id == i for e in entries)]}):
+                selector.SelectSelector(selector.SelectSelectorConfig(
+                    options=[selector.SelectOptionDict(value=e.entry_id, label=e.title) for e in entries],
+                    multiple=True, mode=selector.SelectSelectorMode.DROPDOWN)),
+            vol.Optional(CONF_SOLAR_LIMIT_ENTITIES, description={"suggested_value": current.get(CONF_SOLAR_LIMIT_ENTITIES)}):
+                selector.EntitySelector(selector.EntitySelectorConfig(domain=["sensor", "binary_sensor"], multiple=True)),
+            vol.Optional(CONF_SOLAR_DEFAULT_TILT, default=current.get(
+                CONF_SOLAR_DEFAULT_TILT, SOLAR_DEFAULTS[CONF_SOLAR_DEFAULT_TILT])): _num(0, 90, 1, "°"),
+        }
+        return self.async_show_form(step_id="solar", data_schema=vol.Schema(schema))
 
     async def async_step_heat(self, user_input: dict[str, Any] | None = None):
         """Heat devices (insights/heatnudge.py), SHADOW MODE: add one device (a name, its power or

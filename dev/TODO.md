@@ -79,4 +79,5 @@ Completed items are removed - history lives in `git log` and `RELEASE_NOTES.md`.
 ### To review
 
 - **Auto-naming** (sl, 2026-10-20, INS-21): the names `Hladilnik N` / `Grelnik N`, the words under `exceptions.autoname_*`, and the two detection options (*Auto-name confident loads*, *Add auto-named loads to the Energy dashboard*).
+- **Solar forecast page** (sl, 2026-12-02, corrected solar forecast): the menu entry *Napoved sonca* and the whole `options.step.solar` page (title, description, four fields and their descriptions).
 - **Pair / signature rename** (sl, 2026-11-04): the assistant renamed the Slovenian terms to "par" (pair) and "podpis" (signature) wherever the strings use them.

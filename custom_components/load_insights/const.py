@@ -64,6 +64,18 @@ def plan_key(sensor: str, side: str, what: str) -> str:
     """The option for one sensor's one side: ``plan_target_consumption_full_hours``."""
     return f"plan_{sensor}_{side}_{what}"
 
+
+# Corrected solar forecast (insights/snow.py, docs/specs/2026-12-02-corrected-solar-forecast.md)
+CONF_SOLAR_CORRECTION = "solar_correction"            # on by default
+CONF_SOLAR_RAW_ENTRIES = "solar_raw_entries"          # empty: the dashboard's forecast entries, less this one
+CONF_SOLAR_LIMIT_ENTITIES = "solar_limit_entities"    # MPPT operation modes / a "PV limited" binary sensor
+CONF_SOLAR_DEFAULT_TILT = "solar_default_tilt"        # for a raw entry that carries no geometry
+SOLAR_DEFAULTS = {CONF_SOLAR_CORRECTION: True, CONF_SOLAR_DEFAULT_TILT: 30}
+WEATHER_TTL_S = 3600
+WEATHER_STALE_S = 6 * 3600
+WEATHER_PAST_DAYS = 14     # snow from two weeks back can still sit on the panels in a cold spell
+THROTTLE_SOC_MARGIN = 10   # fallback: an hour within this many points of full_soc may be throttled
+
 # Detection: the meter's raw per-phase readings. Active power is the one
 # that matters most; PF (or reactive power), current and voltage refine the
 # pairs where the meter publishes them. All optional, per phase.

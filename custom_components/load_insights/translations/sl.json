@@ -143,6 +143,7 @@
                     "input_links": "Poveži vhod s tem, kar pojasnjuje",
                     "suggested_inputs": "Predlagani vhodi",
                     "plan": "Načrtovanje SOC",
+                    "solar": "Napoved sonca",
                     "detection": "Zaznavanje porabnikov",
                     "naming": "Poimenuj zaznan porabnik",
                     "grid": "Priključek na omrežje",
@@ -637,6 +638,22 @@
                             "remove": "Naprave, ki naj se odstranijo s seznama."
                         }
                     }
+                }
+            },
+            "solar": {
+                "title": "Napoved sonca",
+                "description": "Napoved sonca, ki jo uporablja načrtovanje, popravljena za sneg na panelih (iz Open-Meteo sneženja, snežne odeje, temperature in sončnega obsevanja) in za to, kar paneli proizvajajo ta trenutek. Ure, ko je PV omejen, se nikoli ne štejejo kot primanjkljaj.",
+                "data": {
+                    "solar_correction": "Popravi napoved",
+                    "solar_raw_entries": "Vnosi napovedi za popravek",
+                    "solar_limit_entities": "Senzorji omejitve PV",
+                    "solar_default_tilt": "Naklon za vnose brez njega"
+                },
+                "data_description": {
+                    "solar_correction": "Izklopljeno: načrtovanje uporablja napoved, kakršna je.",
+                    "solar_raw_entries": "Prazno: tisti, ki jih nadzorna plošča Energija poveže z virom sonca, brez Load Insights. Njihova lastna možnost za sneg naj ostane 0, sicer se sneg šteje dvakrat.",
+                    "solar_limit_entities": "Način delovanja MPPT za vsako polje (šteje le mppt_active) ali binarni senzor, ki je vklopljen, ko je PV omejen. Prazno: izpustijo se ure, ko je baterija manj kot 10 točk od polne.",
+                    "solar_default_tilt": "Naklon panelov za vnos napovedi, ki ga nima."
                 }
             }
         },

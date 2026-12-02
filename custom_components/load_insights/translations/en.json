@@ -143,6 +143,7 @@
                     "input_links": "Link an input to what it explains",
                     "suggested_inputs": "Suggested inputs",
                     "plan": "SOC planning",
+                    "solar": "Solar forecast",
                     "detection": "Load detection",
                     "naming": "Name a detected load",
                     "grid": "Grid connection",
@@ -637,6 +638,22 @@
                             "remove": "Devices to take off the list."
                         }
                     }
+                }
+            },
+            "solar": {
+                "title": "Solar forecast",
+                "description": "The sun forecast the planning uses, corrected for snow on the panels (from Open-Meteo's snowfall, snow depth, temperature and sunshine) and for what the panels are making right now. Hours the PV is being limited never count as a shortfall.",
+                "data": {
+                    "solar_correction": "Correct the forecast",
+                    "solar_raw_entries": "Forecast entries to correct",
+                    "solar_limit_entities": "PV limited sensors",
+                    "solar_default_tilt": "Tilt for entries without one"
+                },
+                "data_description": {
+                    "solar_correction": "Off: the planning uses the forecast as it comes.",
+                    "solar_raw_entries": "Empty: the ones the Energy dashboard links to the solar source, less Load Insights itself. Keep their own snow option at 0, or the snow is counted twice.",
+                    "solar_limit_entities": "Each array's MPPT operation mode (only mppt_active counts), or a binary sensor that is on while the PV is limited. Empty: hours with the battery within 10 points of full are left out.",
+                    "solar_default_tilt": "Panel tilt for a forecast entry that does not carry one."
                 }
             }
         },

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import functools
-
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
+import aiohttp
 from homeassistant.components.energy.data import async_get_manager
 from homeassistant.components.energy.websocket_api import async_get_energy_platforms
 from homeassistant.components.recorder import get_instance, history
@@ -15,6 +15,7 @@ from homeassistant.components.recorder import statistics as rec_stats
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -52,6 +53,15 @@ from .const import (
     CONF_PLAN_MINIMUM_CAP,
     CONF_PLAN_PRODUCTION_SCALE,
     CONF_PLAN_SPREAD,
+    CONF_SOLAR_CORRECTION,
+    CONF_SOLAR_DEFAULT_TILT,
+    CONF_SOLAR_LIMIT_ENTITIES,
+    CONF_SOLAR_RAW_ENTRIES,
+    SOLAR_DEFAULTS,
+    THROTTLE_SOC_MARGIN,
+    WEATHER_PAST_DAYS,
+    WEATHER_STALE_S,
+    WEATHER_TTL_S,
     PLAN_DEFAULTS,
     PLAN_SENSORS,
     PLAN_WEIGHTS,
@@ -72,7 +82,7 @@ from .insights.calendars import CalendarSignals
 from .insights.inputs import LOAD_PREFIX, label_history, own_scoped, project, scoped, usable
 from .insights.covariates import interpolate_hourly
 from .insights.detect import site_topology
-from .insights import heatnudge
+from .insights import heatnudge, snow
 from .insights.grid import GridForecast, build as build_grid
 from .detection import base_load_entities, named_load_energy
 from .insights.planning import absorption_rate, base_consumption, plan_all, room_from_series, spread_evenly, sun_window
@@ -146,6 +156,8 @@ class InsightsData:
     soc_history: tuple = ()
     # SOC planning: sensor (target / minimum / excess) -> {value, attributes, held_since}; None while it has never read
     plan: Dict[str, Optional[dict]] = None  # type: ignore[assignment]
+    # the corrected solar forecast (insights/snow.py): hourly kWh, the raw beside it, cover, factor, reason
+    solar: Optional[snow.Correction] = None
     # One forecast per individually metered device, keyed by its statistic id.
     # A device with no statistics yet has no entry, and its sensor stays
     # unavailable rather than showing a forecast of nothing.
@@ -183,6 +195,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
         self._heat_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.heatnudge")
         self._thermal_said: Dict[str, str] = {}      # each Load Juggler load's last thermal-room reason, to log changes only
         self.thermal_reasons: Dict[str, str] = {}    # dashboard device -> why it has no thermal room (INS-35), for the room sensor
+        self._weather_cache: Dict[tuple, tuple] = {}   # (lat, lon, tilt, azimuth) -> (fetched at, snow.Weather)
 
     def _battery_capacity(self) -> Optional[float]:
         """The capacity sensor's kWh, held at its last good reading while it is
@@ -411,14 +424,35 @@ class InsightsCoordinator(DataUpdateCoordinator):
 
         # --- what the meter will do: consumption less the PV the dashboard's
         # own forecast integrations predict, then the battery in between ---
-        pv = await self._solar_forecast(site, now)
+        sun: Dict[float, float] = {}       # the site's measured solar, kW per hour (the energy of an hour is its mean kW)
+        for sid in site.solar:
+            for t, v in series.get(sid, ()):
+                if v is not None:
+                    sun[t.timestamp()] = sun.get(t.timestamp(), 0.0) + v
+        try:
+            soc_history = await self._soc_history(site, now)
+        except Exception:  # noqa: BLE001 - the SOC sensor then has no actual line, the forecasts go on
+            _LOGGER.exception("Battery SOC history not read")
+            soc_history = ()
+        try:
+            solar = await self._solar_correction(site, now, sun, soc_history, opts)
+        except Exception:  # noqa: BLE001 - the raw forecast goes on without the correction
+            _LOGGER.exception("Solar forecast correction failed; planning on the raw forecast")
+            arrays = await self._raw_arrays(site, now)
+            raw_pv: Dict[float, float] = {}
+            for a in arrays:
+                for k, v in a.raw_kwh.items():
+                    raw_pv[k] = raw_pv.get(k, 0.0) + v
+            solar = snow.Correction(dict(raw_pv), raw_pv, {k: 0.0 for k in raw_pv}, 1.0, None, 0, None, "correction failed")
+        # snow on the panels does not change the sun through the windows: the corrected sun plans the
+        # battery, the raw sun stays for the rooms, the sun window and the base consumption
+        pv, pv_raw = solar.hourly_kwh, solar.raw_kwh
         soc = _read_number(self.hass, site.battery_soc)
         # Where the pack sits decides which conversions its energy pays for.
         # Only an EXPLICIT setting is used: the layout detection auto-derives
         # from the load reading, which at home is a house-consumption template
         # and says nothing about the battery - and reading it as series there
         # would quietly inflate consumption by the inverter's efficiency.
-        opts = self.config_entry.options if self.config_entry else {}
         stored = (opts.get(CONF_DETECTION) or {}).get(CONF_LAYOUT)
         declared = site_topology(opts.get(CONF_INVERTERS) or [], LAYOUT_ALIASES.get(stored, stored))
         topology = declared if declared in (LAYOUT_PARALLEL, LAYOUT_SERIES) else LAYOUT_PARALLEL
@@ -427,18 +461,13 @@ class InsightsCoordinator(DataUpdateCoordinator):
                               site.battery_capacity_kwh, topology=topology),
         )
         try:
-            plan = self._plan(site, now, cons_fc, device_fc, left_out, pv, soc, opts)
+            plan = self._plan(site, now, cons_fc, device_fc, left_out, pv, pv_raw, soc, opts)
         except Exception:  # noqa: BLE001 - the last readings stand, the forecasts go on
             _LOGGER.exception("SOC planning failed; keeping its last readings")
             plan = dict(self._plan_last)
         device_room = {d.energy: room_from_series(series.get(d.energy, ()), now) for d in site.devices}
         try:
-            sun: Dict[float, float] = {}       # the site's measured solar, kW per hour (the energy of an hour is its mean kW)
-            for sid in site.solar:
-                for t, v in series.get(sid, ()):
-                    if v is not None:
-                        sun[t.timestamp()] = sun.get(t.timestamp(), 0.0) + v
-            device_thermal = await self._thermal_rooms(site, series, now, start, opts, temps_hist, temps_fc, sun, pv)
+            device_thermal = await self._thermal_rooms(site, series, now, start, opts, temps_hist, temps_fc, sun, pv_raw)
         except Exception:  # noqa: BLE001 - the history ceilings stand, the forecasts go on
             _LOGGER.exception("Thermal room reading failed; keeping the history ceilings")
             device_thermal = {}
@@ -461,14 +490,10 @@ class InsightsCoordinator(DataUpdateCoordinator):
                                                    "obs": {str(int(k)): round(v, 2) for k, v in reference.items() if k >= cut}})
             except Exception:  # noqa: BLE001 - the forecasts go on; the reference is read again next time
                 _LOGGER.exception("Keeping the weather observations failed")
-        try:
-            soc_history = await self._soc_history(site, now)
-        except Exception:  # noqa: BLE001 - the SOC sensor then has no actual line, the forecasts go on
-            _LOGGER.exception("Battery SOC history not read")
-            soc_history = ()
         data = InsightsData(
             site=site, consumption=cons_fc, remainder=rem_fc, computed_at=now,
             soc_history=soc_history,
+            solar=solar,
             remainder_complete_since=complete_since,
             devices_without_statistics=tuple(labels.get(m, m) for m in missing),
             devices=device_fc,
@@ -699,7 +724,8 @@ class InsightsCoordinator(DataUpdateCoordinator):
         return out
 
     def _plan(self, site: SiteModel, now: datetime, cons_fc: Forecast, device_fc: Dict[str, Forecast],
-              left_out: List[str], pv: Dict[float, float], soc: Optional[float], opts) -> Dict[str, Optional[dict]]:
+              left_out: List[str], pv: Dict[float, float], pv_raw: Dict[float, float], soc: Optional[float],
+              opts) -> Dict[str, Optional[dict]]:
         """The three SOC planning readings (insights/planning.py) from the
         house forecast and the dashboard's sun forecast. One that cannot be
         read this time - an hour of the horizon is missing - keeps its last
@@ -736,11 +762,11 @@ class InsightsCoordinator(DataUpdateCoordinator):
             out[n] = self._plan_last.get(n)
         # when the forecast sun starts and stops: a function of the sun forecast alone,
         # not of the 120 hours or the pack the three readings above need
-        starts, ends = sun_window(now, pv, get(CONF_PLAN_PRODUCTION_SCALE), now.tzinfo)
+        starts, ends = sun_window(now, pv_raw, get(CONF_PLAN_PRODUCTION_SCALE), now.tzinfo)
         out["sun"] = {"starts": starts, "ends": ends} if starts else None
         # the lowest daylight hour of the house forecast, today and tomorrow: from the same two
         # inputs, but unknown is a valid answer here, so it is never held (no held_since)
-        out["base"] = base_consumption(now, use, pv, now.tzinfo)
+        out["base"] = base_consumption(now, use, pv_raw, now.tzinfo)
         # when the pack is next full: read off the excess balance (held with it). A balance that never gets
         # there is an answer, not a missing input: the sensor reads unknown with the reason, and stays
         # unavailable only without a balance (Load Juggler's status took the old unavailable for a dropout)
@@ -754,35 +780,153 @@ class InsightsCoordinator(DataUpdateCoordinator):
                            "until_full_kwh": bal.get("until_full_kwh")}
         return out
 
-    async def _solar_forecast(self, site: SiteModel, now: datetime) -> Dict[float, float]:
-        """Hour key -> forecast PV kWh, from the forecast integrations the
-        Energy dashboard already links to the PV source. This is the same
-        data the dashboard draws as its dashed line, asked for the same way."""
-        if not site.solar_forecast_entries:
+    def _raw_entries(self, site: SiteModel) -> list:
+        """The solar forecast entries the correction starts from: the options page's choice, else the
+        dashboard's linked entries - never Load Insights itself, which may be the dashboard's forecast now."""
+        opts = self.config_entry.options if self.config_entry else {}
+        own = self.config_entry.entry_id if self.config_entry else None
+        ids = opts.get(CONF_SOLAR_RAW_ENTRIES) or site.solar_forecast_entries or []
+        entries = (self.hass.config_entries.async_get_entry(i) for i in ids if i != own)
+        return [e for e in entries if e is not None]
+
+    async def _entry_wh(self, entry) -> Dict[float, float]:
+        """Hour key -> kWh from one forecast entry's Energy platform: the dashboard's dashed line, asked
+        for the same way."""
+        platforms = await async_get_energy_platforms(self.hass)
+        if entry.domain not in platforms:
             return {}
-        try:
-            platforms = await async_get_energy_platforms(self.hass)
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("Solar forecast platforms unavailable: %s", exc)
-            return {}
+        fc = await platforms[entry.domain](self.hass, entry.entry_id)
         out: Dict[float, float] = {}
-        for entry_id in site.solar_forecast_entries:
-            entry = self.hass.config_entries.async_get_entry(entry_id)
-            if entry is None or entry.domain not in platforms:
-                continue
-            try:
-                fc = await platforms[entry.domain](self.hass, entry_id)
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug("Solar forecast from %s failed: %s", entry.domain, exc)
-                continue
-            for iso, wh in ((fc or {}).get("wh_hours") or {}).items():
-                t = dt_util.parse_datetime(iso)
-                if t is None:
-                    continue
+        for iso, wh in ((fc or {}).get("wh_hours") or {}).items():
+            t = dt_util.parse_datetime(iso)
+            if t is not None:
                 k = floor_hour(dt_util.as_local(t)).timestamp()
-                # several arrays on one site sum, as the dashboard sums them
                 out[k] = out.get(k, 0.0) + float(wh) / 1000.0
         return out
+
+    async def _raw_arrays(self, site: SiteModel, now: datetime) -> List[snow.Array]:
+        """One Array per raw forecast entry: its hourly kWh and its geometry (tilt = declination, compass
+        azimuth, a multi-array entry's lists averaged; the options page's tilt and due south without)."""
+        opts = self.config_entry.options if self.config_entry else {}
+        out = []
+        for entry in self._raw_entries(site):
+            try:
+                wh = await self._entry_wh(entry)
+            except Exception as exc:  # noqa: BLE001 - one array missing must not take the others
+                _LOGGER.debug("Solar forecast from %s failed: %s", entry.domain, exc)
+                continue
+            if not wh:
+                continue
+            o = {**(entry.data or {}), **(entry.options or {})}
+            tilt = _mean(o.get("declination"))
+            azimuth = _mean(o.get("azimuth"))
+            out.append(snow.Array(
+                tilt if tilt is not None else float(opts.get(CONF_SOLAR_DEFAULT_TILT, SOLAR_DEFAULTS[CONF_SOLAR_DEFAULT_TILT])),
+                azimuth if azimuth is not None else 180.0, wh))
+        return out
+
+    async def _fetch_weather(self, lat: float, lon: float, tilt: float, azimuth: float, days: int, tz_name: str) -> dict:
+        """Open-Meteo's forecast API (free, no key): what the snow model needs, two weeks back to ``days`` ahead."""
+        params = {"latitude": lat, "longitude": lon, "timezone": tz_name,
+                  "hourly": "snowfall,snow_depth,temperature_2m,global_tilted_irradiance",
+                  "tilt": tilt, "azimuth": azimuth - 180.0,          # Open-Meteo: 0 = south, compass - 180
+                  "past_days": WEATHER_PAST_DAYS, "forecast_days": days}
+        session = async_get_clientsession(self.hass)
+        async with session.get("https://api.open-meteo.com/v1/forecast", params=params,
+                               timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+    async def _weather(self, lat: float, lon: float, tilt: float, azimuth: float,
+                       now: datetime) -> Tuple[Optional[snow.Weather], Optional[str]]:
+        """The weather, fetched at most once an hour; a failed fetch keeps the last good one up to
+        WEATHER_STALE_S, then (None, reason) and the raw forecast passes through."""
+        key = (round(lat, 3), round(lon, 3), round(tilt, 1), round(azimuth, 1))
+        cached = self._weather_cache.get(key)
+        t = now.timestamp()
+        if cached and t - cached[0] < WEATHER_TTL_S:
+            return cached[1], None
+        opts = self.config_entry.options if self.config_entry else {}
+        days = min(16, int(opts.get(CONF_PLAN_DAYS, PLAN_DEFAULTS[CONF_PLAN_DAYS])) + 2)
+        try:
+            payload = await self._fetch_weather(lat, lon, tilt, azimuth, days, getattr(now.tzinfo, "key", "auto"))
+            weather = snow.parse_open_meteo(payload, now.tzinfo)
+            self._weather_cache[key] = (t, weather)
+            return weather, None
+        except Exception as exc:  # noqa: BLE001 - the forecast goes on without the correction
+            _LOGGER.debug("Weather for the solar correction not fetched: %s", exc)
+        if cached and t - cached[0] < WEATHER_STALE_S:
+            return cached[1], None
+        return None, "weather stale" if cached else "no weather"
+
+    async def _state_changes(self, entity_id: str, start: datetime, end: datetime) -> List[Tuple[float, str]]:
+        states = await get_instance(self.hass).async_add_executor_job(
+            history.state_changes_during_period, self.hass, start, end, entity_id, True, False, None, True,
+        )
+        return [(st.last_updated.timestamp(), st.state) for st in states.get(entity_id, [])]
+
+    async def _throttled_hours(self, entities: List[str], soc_history: tuple, full_soc: Optional[float],
+                               now: datetime) -> Set[float]:
+        """Hours the PV was (or may have been) limited, which the measured check never reads as snow: any
+        moment of an hour with an MPPT out of ``mppt_active`` or the "PV limited" sensor on; without such
+        entities, an hour the pack sat within THROTTLE_SOC_MARGIN points of full; else none."""
+        out: Set[float] = set()
+        if entities:
+            start = now - timedelta(hours=snow.COVER_LOOKBACK_H + 2)
+            for eid in entities:
+                changes = sorted(await self._state_changes(eid, start, now))
+                for i, (t, state) in enumerate(changes):
+                    if state in ("off", "mppt_active", "unknown", "unavailable", ""):
+                        continue
+                    until = changes[i + 1][0] if i + 1 < len(changes) else now.timestamp()
+                    h = floor_hour(datetime.fromtimestamp(t, now.tzinfo)).timestamp()
+                    while h < until:
+                        out.add(h)
+                        h += 3600
+            return out
+        if full_soc is None:
+            return out
+        return {float(t) for t, v in soc_history if v is not None and v > full_soc - THROTTLE_SOC_MARGIN}
+
+    async def _solar_correction(self, site: SiteModel, now: datetime, measured: Dict[float, float],
+                                soc_history: tuple, opts) -> snow.Correction:
+        """The raw forecast with the snow cover and the measured check applied (insights/snow.py); the
+        raw forecast passed through, with the reason, whenever it cannot be."""
+        arrays = await self._raw_arrays(site, now)
+        raw: Dict[float, float] = {}
+        for a in arrays:
+            for k, v in a.raw_kwh.items():
+                raw[k] = raw.get(k, 0.0) + v
+
+        def through(reason: str) -> snow.Correction:
+            return snow.Correction(dict(raw), raw, {k: 0.0 for k in raw}, 1.0, None, 0, None, reason)
+        if not arrays:
+            return through("no raw forecast")
+        if not opts.get(CONF_SOLAR_CORRECTION, SOLAR_DEFAULTS[CONF_SOLAR_CORRECTION]):
+            return through("off")
+        entries = self._raw_entries(site)
+        if any((_mean((e.options or {}).get("max_snowcover_depth_cm")) or 0) > 0 for e in entries):
+            # Open-Meteo Solar Forecast's own snow option (ground snow depth): correcting again would count it twice
+            return through("a raw entry applies its own snow factor (max_snowcover_depth_cm)")
+        lat, lon = self.hass.config.latitude, self.hass.config.longitude
+        for e in entries:
+            o = {**(e.data or {}), **(e.options or {})}
+            try:
+                lat, lon = float(o["latitude"]), float(o["longitude"])
+                break
+            except (KeyError, TypeError, ValueError):
+                continue
+        weather, why = await self._weather(lat, lon, arrays[0].tilt_deg, arrays[0].azimuth_deg, now)
+        if weather is None:
+            return through(why or "no weather")
+        full = None
+        if site.battery_soc:
+            ent = opts.get(CONF_PLAN_FULL_SOC_ENTITY)
+            full = _read_number(self.hass, [ent]) if ent else None
+            full = full if full is not None else opts.get(CONF_PLAN_FULL_SOC, PLAN_DEFAULTS[CONF_PLAN_FULL_SOC])
+        throttled = await self._throttled_hours(list(opts.get(CONF_SOLAR_LIMIT_ENTITIES) or []), soc_history, full, now)
+        scale = opts.get(CONF_PLAN_PRODUCTION_SCALE, PLAN_DEFAULTS[CONF_PLAN_PRODUCTION_SCALE])
+        return snow.correct(arrays, weather, measured, throttled, floor_hour(now).timestamp(), scale)
 
     async def _input_signal(self, eid: str, start: datetime, now: datetime,
                             horizon_keys: List[float]) -> Tuple[Optional[CalendarSignals], str]:
@@ -1115,6 +1259,16 @@ class InsightsCoordinator(DataUpdateCoordinator):
             return {}
         keys = [b.timestamp() for b in hour_buckets(floor_hour(now), HORIZON_HOURS)]
         return interpolate_hourly(points, keys)
+
+
+def _mean(value) -> Optional[float]:
+    """A number, or a list of numbers (a multi-array entry's option) averaged; None for anything else."""
+    vals = value if isinstance(value, (list, tuple)) else [value]
+    try:
+        nums = [float(v) for v in vals if v is not None]
+    except (TypeError, ValueError):
+        return None
+    return sum(nums) / len(nums) if nums else None
 
 
 def _read_number(hass, entity_ids) -> Optional[float]:
