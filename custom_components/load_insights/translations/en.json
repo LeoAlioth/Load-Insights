@@ -113,6 +113,42 @@
             },
             "heat_scorecard": {
                 "name": "Heat nudge scorecard"
+            },
+            "solar_forecast_today": {
+                "name": "Solar forecast today"
+            },
+            "solar_forecast_today_remaining": {
+                "name": "Solar forecast today remaining"
+            },
+            "solar_forecast_tomorrow": {
+                "name": "Solar forecast tomorrow"
+            },
+            "solar_forecast_d2": {
+                "name": "Solar forecast day 2"
+            },
+            "solar_forecast_d3": {
+                "name": "Solar forecast day 3"
+            },
+            "solar_forecast_d4": {
+                "name": "Solar forecast day 4"
+            },
+            "solar_forecast_power_now": {
+                "name": "Solar forecast power now"
+            },
+            "usable_solar_today": {
+                "name": "Usable solar today"
+            },
+            "usable_solar_tomorrow": {
+                "name": "Usable solar tomorrow"
+            },
+            "usable_solar_d2": {
+                "name": "Usable solar day 2"
+            },
+            "usable_solar_d3": {
+                "name": "Usable solar day 3"
+            },
+            "usable_solar_d4": {
+                "name": "Usable solar day 4"
             }
         },
         "binary_sensor": {

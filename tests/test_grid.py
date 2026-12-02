@@ -117,5 +117,15 @@ def test_a_lossless_pack_is_not_a_thing_and_the_old_answer_proves_it():
     assert round(came_out / went_in, 2) == round(G.AC_CHARGE * G.AC_DISCHARGE, 2)
 
 
+def test_usable_pv_cuts_what_a_full_pack_cannot_take():
+    # 1 kWh pack at 90 %: of 3 kWh of sun with 0.5 used, the pack takes what fits and the rest is cut
+    g = G.build(hours([0.5, 0.5]), pv([3.0, 0.0]), soc=90.0, capacity_kwh=1.0)
+    u = G.usable_pv(g)
+    taken = -g.hours[0].battery_kwh
+    assert abs(u[T0.timestamp()] - (0.5 + taken)) < 1e-9, (u, taken)
+    assert 0.5 < u[T0.timestamp()] < 3.0
+    assert u[(T0 + timedelta(hours=1)).timestamp()] == 0.0
+
+
 if __name__ == "__main__":
     run_main(globals())

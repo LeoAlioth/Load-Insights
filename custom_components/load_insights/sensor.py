@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from homeassistant.components.energy.data import async_get_manager
@@ -26,9 +26,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (BASE_LOAD_GRID, BASE_LOAD_MIN_W, CONF_BASE_LOAD_PHASES,
-                    CONF_BATTERY_CAPACITY_ENTITY, CONF_HEAT_DEVICES, DOMAIN)
+                    CONF_BATTERY_CAPACITY_ENTITY, CONF_HEAT_DEVICES, CONF_SOLAR_RAW_ENTRIES, DOMAIN)
 from homeassistant.util import dt as dt_util
 
+from .insights.grid import usable_pv
 from .insights.heatnudge import parse_devices
 from .insights.planning import rate_from_wh, room_to_absorb
 
@@ -92,6 +93,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
                 _forget(hass, "sensor", f"{entry.entry_id}_{key}")      # made before a SOC was linked
     else:
         for key in [e[0] for e in PLAN_ENTITIES + SUN_ENTITIES] + [FULL_ENTITY[0]]:
+            _forget(hass, "sensor", f"{entry.entry_id}_{key}")
+    # The corrected solar forecast and the usable solar beside it (insights/snow.py), wherever there is a
+    # raw forecast to correct: the options page's entries or the dashboard's
+    if site.solar_forecast_entries or entry.options.get(CONF_SOLAR_RAW_ENTRIES):
+        entities += [SolarDaySensor(coordinator, entry, *e) for e in SOLAR_ENTITIES]
+        entities.append(SolarPowerNowSensor(coordinator, entry))
+    else:
+        for key in [e[0] for e in SOLAR_ENTITIES] + [SolarPowerNowSensor.KEY]:
             _forget(hass, "sensor", f"{entry.entry_id}_{key}")
     entities += [DeviceForecastSensor(coordinator, entry, d) for d in site.devices]
     entities += [DeviceRoomSensor(coordinator, entry, d) for d in site.devices]
@@ -909,6 +918,103 @@ class PlanSensor(CoordinatorEntity, SensorEntity):
             return {}
         # the base consumption is never held: unknown is an answer, so it has no held_since
         return {**r["attributes"], **({"held_since": r["held_since"]} if "held_since" in r else {})}
+
+
+# (key, source, day offset, the rest of today only): source "solar" = the corrected forecast, "usable" = what
+# the house and the pack can take of it (grid.usable_pv), never folded into what the planner reads
+SOLAR_ENTITIES = (("solar_forecast_today", "solar", 0, False), ("solar_forecast_today_remaining", "solar", 0, True),
+                  ("solar_forecast_tomorrow", "solar", 1, False), ("solar_forecast_d2", "solar", 2, False),
+                  ("solar_forecast_d3", "solar", 3, False), ("solar_forecast_d4", "solar", 4, False),
+                  ("usable_solar_today", "usable", 0, False), ("usable_solar_tomorrow", "usable", 1, False),
+                  ("usable_solar_d2", "usable", 2, False), ("usable_solar_d3", "usable", 3, False),
+                  ("usable_solar_d4", "usable", 4, False))
+
+
+def _iso(k: float) -> str:
+    return dt_util.as_local(dt_util.utc_from_timestamp(k)).isoformat()
+
+
+def _solar_hours(data: Optional[InsightsData], source: str) -> Optional[dict]:
+    """Hour key -> kWh of the corrected forecast, or of the usable solar; None before the first pass."""
+    if data is None or data.solar is None:
+        return None
+    if source == "solar":
+        return data.solar.hourly_kwh
+    return usable_pv(data.grid) if data.grid is not None else None
+
+
+class SolarDaySensor(CoordinatorEntity, SensorEntity):
+    """One day of the corrected solar forecast (snow cover and the measured check, insights/snow.py) or of
+    the usable solar, in the Open-Meteo forecast's shape: the day's kWh, its hours in ``wh_hours``. Today's
+    corrected sensor also carries the raw forecast, the cover, the conditions factor and why a correction
+    is off (``reason``)."""
+
+    _unrecorded_attributes = frozenset({"wh_hours", "raw_wh_hours", "cover"})
+
+    def __init__(self, coordinator: InsightsCoordinator, entry: ConfigEntry, key: str, source: str, day: int,
+                 remaining: bool) -> None:
+        super().__init__(coordinator)
+        self._source, self._day, self._remaining = source, day, remaining
+        self._diagnostics = key == "solar_forecast_today"
+        on_site(self, entry, key)
+        self._attr_device_class = SensorDeviceClass.ENERGY
+        self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+        self._attr_suggested_display_precision = 1
+
+    def _hours(self) -> Optional[dict]:
+        hours = _solar_hours(self.coordinator.data, self._source)
+        if hours is None:
+            return None
+        now = dt_util.now()
+        day = (now + timedelta(days=self._day)).date()
+        start = now.replace(minute=0, second=0, microsecond=0).timestamp() if self._remaining else None
+        return {k: v for k, v in hours.items()
+                if dt_util.as_local(dt_util.utc_from_timestamp(k)).date() == day and (start is None or k >= start)}
+
+    @property
+    def available(self) -> bool:
+        return super().available and _solar_hours(self.coordinator.data, self._source) is not None
+
+    @property
+    def native_value(self) -> Optional[float]:
+        hours = self._hours()
+        return None if hours is None else round(sum(hours.values()), 3)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        hours = self._hours() or {}
+        out: dict[str, Any] = {"wh_hours": {_iso(k): round(v * 1000) for k, v in sorted(hours.items())}}
+        sol = self.coordinator.data.solar if self.coordinator.data is not None else None
+        if self._diagnostics and sol is not None:
+            out.update({
+                "raw_wh_hours": {_iso(k): round(sol.raw_kwh[k] * 1000) for k in sorted(hours) if k in sol.raw_kwh},
+                "cover": {_iso(k): round(sol.cover.get(k, 0.0), 2) for k in sorted(hours)},
+                "factor": round(sol.factor, 3), "ratio": None if sol.ratio is None else round(sol.ratio, 3),
+                "window_hours": sol.window_hours, "cover_reset": sol.cover_reset, "reason": sol.reason,
+                "weather_fetched": self.coordinator.weather_fetched})
+        return out
+
+
+class SolarPowerNowSensor(_PowerW, CoordinatorEntity):
+    """This hour's corrected solar forecast as power (W), like the Open-Meteo forecast's power now."""
+
+    KEY = "solar_forecast_power_now"
+
+    def __init__(self, coordinator: InsightsCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        on_site(self, entry, self.KEY)
+
+    @property
+    def available(self) -> bool:
+        return super().available and _solar_hours(self.coordinator.data, "solar") is not None
+
+    @property
+    def native_value(self) -> Optional[float]:
+        hours = _solar_hours(self.coordinator.data, "solar")
+        if hours is None:
+            return None
+        k = dt_util.now().replace(minute=0, second=0, microsecond=0).timestamp()
+        return round(hours.get(k, 0.0) * 1000)
 
 
 class _HeatBase(CoordinatorEntity, SensorEntity):

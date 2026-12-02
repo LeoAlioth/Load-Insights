@@ -113,6 +113,42 @@
             },
             "heat_scorecard": {
                 "name": "Premik ogrevanja: dnevna primerjava"
+            },
+            "solar_forecast_today": {
+                "name": "Napoved sonca danes"
+            },
+            "solar_forecast_today_remaining": {
+                "name": "Napoved sonca danes preostanek"
+            },
+            "solar_forecast_tomorrow": {
+                "name": "Napoved sonca jutri"
+            },
+            "solar_forecast_d2": {
+                "name": "Napoved sonca dan 2"
+            },
+            "solar_forecast_d3": {
+                "name": "Napoved sonca dan 3"
+            },
+            "solar_forecast_d4": {
+                "name": "Napoved sonca dan 4"
+            },
+            "solar_forecast_power_now": {
+                "name": "Napoved sonca moč zdaj"
+            },
+            "usable_solar_today": {
+                "name": "Uporabno sonce danes"
+            },
+            "usable_solar_tomorrow": {
+                "name": "Uporabno sonce jutri"
+            },
+            "usable_solar_d2": {
+                "name": "Uporabno sonce dan 2"
+            },
+            "usable_solar_d3": {
+                "name": "Uporabno sonce dan 3"
+            },
+            "usable_solar_d4": {
+                "name": "Uporabno sonce dan 4"
             }
         },
         "binary_sensor": {

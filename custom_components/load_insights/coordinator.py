@@ -196,6 +196,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
         self._thermal_said: Dict[str, str] = {}      # each Load Juggler load's last thermal-room reason, to log changes only
         self.thermal_reasons: Dict[str, str] = {}    # dashboard device -> why it has no thermal room (INS-35), for the room sensor
         self._weather_cache: Dict[tuple, tuple] = {}   # (lat, lon, tilt, azimuth) -> (fetched at, snow.Weather)
+        self.weather_fetched: Optional[str] = None     # when the snow model's weather last came in, for the sensor
 
     def _battery_capacity(self) -> Optional[float]:
         """The capacity sensor's kWh, held at its last good reading while it is
@@ -852,6 +853,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
             payload = await self._fetch_weather(lat, lon, tilt, azimuth, days, getattr(now.tzinfo, "key", "auto"))
             weather = snow.parse_open_meteo(payload, now.tzinfo)
             self._weather_cache[key] = (t, weather)
+            self.weather_fetched = now.isoformat()
             return weather, None
         except Exception as exc:  # noqa: BLE001 - the forecast goes on without the correction
             _LOGGER.debug("Weather for the solar correction not fetched: %s", exc)

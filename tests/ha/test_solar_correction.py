@@ -152,5 +152,43 @@ def test_sun_window_and_base_read_the_raw_sun():
     assert out["sun"] is not None and out["sun"]["starts"] is not None, out["sun"]
 
 
+def _sensor_data():
+    from homeassistant.util import dt as dt_util
+    from custom_components.load_insights.insights import snow
+    from custom_components.load_insights.insights.grid import build
+    base = dt_util.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    keys = [(base + timedelta(hours=i)).timestamp() for i in range(48)]
+    corr = {k: ((1.0 if i < 24 else 0.5) if 8 <= i % 24 <= 15 else 0.0) for i, k in enumerate(keys)}
+    raw = {k: v * 2 for k, v in corr.items()}
+    sol = snow.Correction(corr, raw, {k: 0.5 for k in keys}, 1.0, 0.5, 3, "covered", None)
+    grid = build([(base + timedelta(hours=i), 0.2) for i in range(48)], corr, 99.0, 1.0)
+    return keys, SimpleNamespace(solar=sol, grid=grid)
+
+
+def test_sensors_split_by_local_day():
+    import custom_components.load_insights.sensor as SE
+    keys, data = _sensor_data()
+    coord = SimpleNamespace(data=data, weather_fetched="t", last_update_success=True)
+    e = SimpleNamespace(entry_id="LI")
+    today = SE.SolarDaySensor(coord, e, "solar_forecast_today", "solar", 0, False)
+    tomorrow = SE.SolarDaySensor(coord, e, "solar_forecast_tomorrow", "solar", 1, False)
+    usable = SE.SolarDaySensor(coord, e, "usable_solar_today", "usable", 0, False)
+    assert today.native_value == 8.0 and tomorrow.native_value == 4.0, (today.native_value, tomorrow.native_value)
+    attrs = today.extra_state_attributes
+    assert len(attrs["wh_hours"]) == 24 and attrs["cover_reset"] == "covered"
+    assert sum(attrs["raw_wh_hours"].values()) == 16000
+    assert usable.native_value < today.native_value       # a full pack takes little of it
+
+
+def test_energy_platform_returns_corrected_wh_hours():
+    import custom_components.load_insights.energy as EN
+    keys, data = _sensor_data()
+    entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=SimpleNamespace(data=data)))
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_get_entry=lambda i: entry if i == "LI" else None))
+    out = run(EN.async_get_solar_forecast(hass, "LI"))
+    assert sum(out["wh_hours"].values()) == 12000 and len(out["wh_hours"]) == 48
+    assert run(EN.async_get_solar_forecast(hass, "nope")) is None
+
+
 if __name__ == "__main__":
     run_main(globals())
