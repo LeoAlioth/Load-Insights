@@ -495,6 +495,10 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         self._livepower = LivePower()
         self._live_due: Dict[str, float] = {}
         self._live_writers: Dict[str, Callable[[], None]] = {}
+        # the entities that show what is running (Running, the running list): written when the set changes,
+        # not with the minute's update (INS-39) - see _write_running
+        self._running_writers: Dict[int, Callable[[], None]] = {}
+        self._running_was: Optional[frozenset] = None
         self._dashboard_was: Optional[tuple] = None     # _dashboard_key as the Energy dashboard list was last written
         self._saved_at: Optional[float] = None
         self._history_saved_at: Optional[float] = None
@@ -1942,6 +1946,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         self.last_run = now
         if live:
             self.caught_up = True
+            self._write_running(end.timestamp())
             if self._profiler is not None:
                 await self._profile_pass_done()
             return
@@ -2395,6 +2400,31 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         """A named load's power entity is written when its live power is (_write_live), not with the others."""
         self._live_writers[name] = write
         return lambda: self._live_writers.pop(name, None)
+
+    @callback
+    def listen_running(self, write: Callable[[], None]) -> Callable[[], None]:
+        """An entity showing what is running is written when that changes (_write_running), as well as each minute."""
+        key = id(write)
+        self._running_writers[key] = write
+        return lambda: self._running_writers.pop(key, None)
+
+    @callback
+    def _write_running(self, now_ts: float) -> None:
+        """After a live step: when the loads running (Fleet.running - their names and pairs) changed, write the
+        entities that show them at once. With the minute's update alone, a load showed up to 60 s after its
+        run opened - on top of the declaring lag (Hiša's floor heating, 2026-12-01: 80-140 s, INS-39)."""
+        if not self._running_writers:
+            return
+        try:
+            seen = frozenset((r["name"], r["ref"]) for r in self.fleet.running(now_ts))
+        except Exception:  # noqa: BLE001 - showing it late must never stop detection
+            _LOGGER.exception("Running loads not worked out")
+            return
+        if seen == self._running_was:
+            return
+        self._running_was = seen
+        for write in list(self._running_writers.values()):
+            write()
 
     @callback
     def _write_live(self) -> None:

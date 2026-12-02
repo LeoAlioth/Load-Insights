@@ -566,6 +566,11 @@ class DetectedLoadsSensor(_DetectionBase):
         self._link = f"/config/integrations/integration/{DOMAIN}#config_entry={entry.entry_id}"
         self._slow = None
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # its running list is written the moment what is running changes, not only each minute (INS-39)
+        self.async_on_remove(self._runner.listen_running(self.async_write_ha_state))
+
     def _slow_parts(self) -> tuple:
         """(the refs offered for naming, the look-alike suggestions), worked out again when a name
         changes or every LIBRARY_REFRESH_S, not every pass: on Home's Yellow this sensor's update was

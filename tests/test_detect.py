@@ -7101,11 +7101,13 @@ def test_the_base_load_is_the_hour_of_days_minimum_not_the_idle_floor():
     assert 100.0 < edge < 500.0, edge
     assert D.PhaseState.from_dict(st.to_dict()).base_load_at(day0 + 3 * 86400.0 + 3600.0 * 2.5) == night
     # ten days kept: the first day's lower night falls out of the table after BASE_LOAD_DAYS more
-    for d in range(3, 3 + D.BASE_LOAD_DAYS):
+    # (one day more than the table holds: day 3 kept the night's 100 W held from 23:50
+    # through the hours before the outage reading - INS-37's held value - and drops out too)
+    for d in range(3, 4 + D.BASE_LOAD_DAYS):
         for k in range(24 * 6):
             st.process(day0 + d * 86400.0 + k * 600.0, 150.0)
     assert len(st.floor_days) == D.BASE_LOAD_DAYS
-    assert abs(st.base_load_at(day0 + 14 * 86400.0 + 3600.0 * 2.5) - 150.0) < 1e-6
+    assert abs(st.base_load_at(day0 + 15 * 86400.0 + 3600.0 * 2.5) - 150.0) < 1e-6
 
 
 def test_a_sub_meters_zero_reading_is_its_device_off_and_counts_toward_its_base_load():
@@ -7131,6 +7133,34 @@ def test_a_sub_meters_zero_reading_is_its_device_off_and_counts_toward_its_base_
     f.process({"a": [(day0 + 30.0, 300.0), (day0 + 90.0, 300.0)]},
               {"Plug": {"a": [(day0 + 60.0, 0.0), (day0 + 120.0, 0.0)]}}, now_ts=day0 + 600.0)
     assert f.subs["Plug"].zero_is_off is True and f.main.zero_is_off is False
+
+
+def test_a_silent_plugs_held_zero_counts_in_every_hour_it_covered():
+    """INS-37, 2026-12-01: a plug at 0 W sends nothing until it changes, so the hours it
+    sat silent took the nearest hour read - one with its device running - and Kozolec's
+    power strip and pond filter (0 W since the day before) kept inflated base loads. The
+    held value is the reading in every hour of the silence, and a meter's base load now
+    is never above what it holds."""
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+    st = D.PhaseState()
+    st.baseline, st.noise, st.level = 0.0, 5.0, 0.0
+    st.zero_is_off = True
+    st.process(day0 + 3600.0 * 1 + 60.0, 1000.0)         # 01:01 the device runs
+    st.process(day0 + 3600.0 * 1 + 1200.0, 0.0)          # 01:20 off - and nothing more until 10:05
+    st.process(day0 + 3600.0 * 10 + 300.0, 0.0)
+    assert st.base_load_at(day0 + 3600.0 * 5.5) == 0.0   # 05:00 was never read, but held 0
+    # the fleet's base load now: never above the held reading
+    f = D.Fleet()
+    det = D.Detector()
+    det.zero_is_off = True
+    st2 = det.phases["a"]
+    st2.zero_is_off = True
+    st2.process(day0 + 60.0, 1000.0)                     # only ever read running...
+    st2.process(day0 + 120.0, 0.0)                       # ...then off and silent
+    st2.floor_days = [[int(day0 // 86400), [1000.0] * 24]]
+    st2._floor_rev += 1
+    f.subs["Plug"] = det
+    assert f.base_load("Plug")[0] == 0.0
 
 
 def test_a_named_loads_live_watts_are_its_model_pulled_toward_the_phase_by_its_share_squared():

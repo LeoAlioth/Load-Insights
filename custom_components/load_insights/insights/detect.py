@@ -2601,6 +2601,13 @@ class PhaseState:
             moved = prev_w is not None and abs(w - prev_w) >= self.noise_at(prev_w)
             same = self.last_ts is not None and ts - self.last_ts <= SAME_UPDATE_S
             self._moved = moved or (same and self._moved)
+            if self.last_ts is not None and prev_w is not None:
+                # the value held through a silence is the reading in every hour it
+                # covered: a plug at 0 W sends nothing until it changes, and its hours
+                # took the nearest hour read - one with its device running (INS-37)
+                hour = (int(self.last_ts // 3600) + 1) * 3600.0
+                for k in range(min(int((ts - hour) // 3600) + 1, 24 * BASE_LOAD_DAYS) if ts > hour else 0):
+                    self._note_minimum(hour + k * 3600.0, prev_w)
             self._note_minimum(ts, w)
             base = self.base_load_at(ts)
             if self.last_ts is not None and base is not None and ts > self.last_ts:
@@ -10839,6 +10846,12 @@ class Fleet:
         det = self._det(meter)
         sts = [] if det is None else [st for p, st in det.phases.items() if phase is None or p == phase]
         bases = [st.base_load_at(st.last_ts) for st in sts if st.last_ts is not None]
+        # never above the reading held now: a plug sitting at 0 W since yesterday reports
+        # nothing new, and its base was the last hour it spoke in (INS-37); the grid's 0
+        # stays an outage
+        bases = [b if b is None or st.last_w is None or (st.last_w <= 0.0 and not det.zero_is_off)
+                 else min(b, max(st.last_w, 0.0))
+                 for b, st in zip(bases, [st for st in sts if st.last_ts is not None])]
         bases = [b for b in bases if b is not None]
         return (sum(bases) if bases else None), sum(st.floor_wh for st in sts)
 

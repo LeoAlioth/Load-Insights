@@ -50,6 +50,11 @@ class NamedLoadRunning(CoordinatorEntity, BinarySensorEntity):
         self._attr_unique_id = _running_uid(entry.entry_id, name)
         self._attr_device_info = _child_device(entry, f"load_{name}", name, "Load")
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # written the moment what is running changes, not only with the minute's update (INS-39)
+        self.async_on_remove(self._runner.listen_running(self.async_write_ha_state))
+
     @property
     def is_on(self) -> bool:
         return self._name in self._runner.active_by_name()
