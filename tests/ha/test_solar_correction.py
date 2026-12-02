@@ -37,6 +37,7 @@ def coordinator(entries, options=None, own="LI"):
     c.hass = SimpleNamespace(config=SimpleNamespace(latitude=46.0, longitude=14.5),
                              config_entries=SimpleNamespace(async_get_entry=by_id.get))
     c._weather_cache = {}
+    c._past_raw = {}
 
     async def entry_wh(e):
         return dict(WH)
@@ -188,6 +189,19 @@ def test_energy_platform_returns_corrected_wh_hours():
     out = run(EN.async_get_solar_forecast(hass, "LI"))
     assert sum(out["wh_hours"].values()) == 12000 and len(out["wh_hours"]) == 48
     assert run(EN.async_get_solar_forecast(hass, "nope")) is None
+
+
+def test_past_raw_hours_are_remembered_when_the_entry_drops_them():
+    # a source that only returns today onwards (forecast.solar) must not cost the midnight pass yesterday's evidence
+    c = coordinator([entry("A", declination=36, azimuth=174)])
+    c._past_raw = {}
+    run(c._raw_arrays(site(["A"]), NOW))                       # a pass at noon on day 1 sees the full day
+
+    async def from_midnight(e):
+        return {k: v for k, v in WH.items() if k >= H[24]}
+    c._entry_wh = from_midnight
+    arrays = run(c._raw_arrays(site(["A"]), NOW + timedelta(hours=12)))   # 00:20 on day 2
+    assert arrays[0].raw_kwh.get(H[14]) == 2.0, sorted(arrays[0].raw_kwh)[:3]
 
 
 if __name__ == "__main__":

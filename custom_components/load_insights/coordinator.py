@@ -197,6 +197,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
         self.thermal_reasons: Dict[str, str] = {}    # dashboard device -> why it has no thermal room (INS-35), for the room sensor
         self._weather_cache: Dict[tuple, tuple] = {}   # (lat, lon, tilt, azimuth) -> (fetched at, snow.Weather)
         self.weather_fetched: Optional[str] = None     # when the snow model's weather last came in, for the sensor
+        self._past_raw: Dict[str, Dict[float, float]] = {}   # raw entry -> its hours as last seen, the last ~26 h kept
 
     def _battery_capacity(self) -> Optional[float]:
         """The capacity sensor's kWh, held at its last good reading while it is
@@ -816,6 +817,14 @@ class InsightsCoordinator(DataUpdateCoordinator):
             except Exception as exc:  # noqa: BLE001 - one array missing must not take the others
                 _LOGGER.debug("Solar forecast from %s failed: %s", entry.domain, exc)
                 continue
+            # past hours as last seen: a source that drops them after midnight (forecast.solar) must not cost the
+            # measured check yesterday's evidence (snow.COVER_LOOKBACK_H). In memory: Open-Meteo keeps its past anyway.
+            # ponytail: lost on restart, a Store if a dropping source ever matters across one
+            cut = floor_hour(now).timestamp() - 3600 * (snow.COVER_LOOKBACK_H + 2)
+            seen = {k: v for k, v in self._past_raw.get(entry.entry_id, {}).items() if k >= cut}
+            seen.update(wh)
+            self._past_raw[entry.entry_id] = seen
+            wh = {**seen, **wh}
             if not wh:
                 continue
             o = {**(entry.data or {}), **(entry.options or {})}
