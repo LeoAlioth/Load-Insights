@@ -144,7 +144,7 @@ def test_old_hours_do_not_count():
     # yesterday afternoon's miss says nothing about this morning
     raw = flat(2.0)
     c = S.correct([S.Array(30, 180, raw)], weather(48, depth=0.0), {H[i]: 0.2 for i in (2, 3, 4)}, set(), NOW)
-    assert c.factor == 1.0 and c.window_hours == 0
+    assert c.factor == 1.0 and c.cover_reset is None
 
 
 def test_two_arrays_with_their_own_tilt():
@@ -169,6 +169,17 @@ def test_partial_output_under_modelled_cover_follows_the_measurement():
     w = weather(48, {0: 3.0}, depth=0.05, temp=-5.0, poa=0.0)
     c = S.correct([S.Array(30, 180, raw)], w, {H[i]: 1.0 for i in (9, 10, 11)}, set(), NOW)
     assert c.cover_reset == "covered" and abs(c.hourly_kwh[H[13]] - 1.0) < 1e-9, (c.cover_reset, c.hourly_kwh[H[13]])
+
+
+def test_yesterdays_covered_panels_carry_into_the_night():
+    # ice the model cannot see: yesterday afternoon made 5 %, the plan at midnight must know
+    raw = flat(2.0, 72)
+    raw.update({H[i]: 0.0 for i in range(72) if not 8 <= i % 24 <= 15})
+    w = weather(72, depth=0.08, temp=-6.0, poa=0.0)
+    meas = {H[i]: 0.1 for i in (13, 14, 15)}
+    c = S.correct([S.Array(36, 174, raw)], w, meas, set(), H[24])
+    assert c.cover_reset == "covered", c.cover_reset
+    assert abs(c.hourly_kwh[H[34]] - 0.1) < 1e-9, c.hourly_kwh[H[34]]
 
 
 if __name__ == "__main__":

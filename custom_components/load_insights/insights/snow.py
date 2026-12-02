@@ -75,6 +75,7 @@ RESET_LOW = 0.3
 RESET_HIGH = 0.8
 CLEAR_COVER = 0.2
 SNOW_LOOKBACK_H = 72
+COVER_LOOKBACK_H = 24  # cover outlasts the night: the last daylight hours, even yesterday's
 
 
 @dataclass(frozen=True)
@@ -96,25 +97,31 @@ class Correction:
     reason: Optional[str]
 
 
+def _window(measured_kwh, forecast_kwh, throttled, now_key, window, floor_kwh, lookback_h):
+    """The last ``window`` usable hours before ``now_key``, at most ``lookback_h`` back."""
+    used = []
+    for i in range(1, lookback_h + 1):
+        h = now_key - 3600 * i
+        if forecast_kwh.get(h, 0.0) < floor_kwh or measured_kwh.get(h) is None or h in throttled:
+            continue
+        used.append(h)
+        if len(used) == window:
+            break
+    return used
+
+
 def measured_ratio(measured_kwh: Dict[float, float], forecast_kwh: Dict[float, float],
                    throttled: Set[float], now_key: float, window: int = 3,
-                   floor_kwh: float = 0.05) -> Tuple[Optional[float], int]:
+                   floor_kwh: float = 0.05, lookback_h: int = FADE_HOURS) -> Tuple[Optional[float], int]:
     """Energy-weighted measured / forecast over the last ``window`` usable hours.
 
-    Usable: before ``now_key`` and at most ``FADE_HOURS`` back (older evidence
-    has faded anyway), forecast >= ``floor_kwh``, measured known, not throttled.
+    Usable: before ``now_key``, at most ``lookback_h`` back, forecast >=
+    ``floor_kwh``, measured known, not throttled. None with fewer than 2.
     """
-    got, want, n = 0.0, 0.0, 0
-    for i in range(1, FADE_HOURS + 1):
-        h = now_key - 3600 * i
-        fc = forecast_kwh.get(h, 0.0)
-        m = measured_kwh.get(h)
-        if fc < floor_kwh or m is None or h in throttled:
-            continue
-        got, want, n = got + m, want + fc, n + 1
-        if n == window:
-            break
-    return (got / want, n) if n >= 2 else (None, 0)
+    used = _window(measured_kwh, forecast_kwh, throttled, now_key, window, floor_kwh, lookback_h)
+    if len(used) < 2:
+        return None, 0
+    return sum(measured_kwh[h] for h in used) / sum(forecast_kwh[h] for h in used), len(used)
 
 
 def _sum(dicts: Sequence[Dict[float, float]]) -> Dict[float, float]:
@@ -143,13 +150,12 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
         return _sum([{h: v * (1 - c[h]) for h, v in a.raw_kwh.items()} for a, c in zip(arrays, cs)])
 
     scaled_raw = {h: v * scale for h, v in raw.items()}
-    ratio, n = measured_ratio(measured_kwh, scaled_raw, throttled, now_key)
+    ratio, n = measured_ratio(measured_kwh, scaled_raw, throttled, now_key, lookback_h=COVER_LOOKBACK_H)
     reset, factor = None, 1.0
     if ratio is not None:
         mod = modelled(covers)
-        win = [now_key - 3600 * i for i in range(1, FADE_HOURS + 1)]
-        want = sum(scaled_raw.get(h, 0.0) for h in win)
-        cover_now = 1 - sum(mod.get(h, 0.0) * scale for h in win) / want if want else 0.0
+        win = _window(measured_kwh, scaled_raw, throttled, now_key, 3, 0.05, COVER_LOOKBACK_H)
+        cover_now = 1 - sum(mod.get(h, 0.0) * scale for h in win) / sum(scaled_raw[h] for h in win)
         snow_about = weather.snow_depth_m.get(now_key, 0.0) >= DEPTH_THRESHOLD_M or any(
             weather.snowfall_cm.get(now_key - 3600 * i, 0.0) > 0 for i in range(1, SNOW_LOOKBACK_H + 1))
         start = None
