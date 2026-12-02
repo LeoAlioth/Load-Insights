@@ -19,5 +19,7 @@ async def async_get_solar_forecast(hass: HomeAssistant, config_entry_id: str) ->
     solar = getattr(data, "solar", None)
     if solar is None:
         return None
+    # past hours as they were forecast (coordinator._freeze_solar), not the production hourly_kwh carries
+    hours = getattr(data, "solar_dashboard", None) or solar.hourly_kwh
     return {"wh_hours": {dt_util.utc_from_timestamp(k).isoformat(): round(v * 1000)
-                         for k, v in sorted(solar.hourly_kwh.items())}}
+                         for k, v in sorted(hours.items())}}

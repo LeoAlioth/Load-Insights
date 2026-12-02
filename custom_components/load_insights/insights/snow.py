@@ -187,6 +187,31 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
     cover = {}
     for h in raw:
         tot = raw[h]
+        if h < now_key and h in measured_kwh and tot * scale >= 0.05:
+            # an hour that is over: the cover its production implies, not the model's guess
+            cover[h] = min(1.0, max(0.0, 1 - measured_kwh[h] / (tot * scale)))
+            continue
         cover[h] = (sum(a.raw_kwh.get(h, 0.0) * c.get(h, 0.0) for a, c in zip(arrays, covers)) / tot
                     if tot else sum(c.get(h, 0.0) for c in covers) / len(covers))
     return Correction(out, raw, cover, factor, ratio, n, reset, None)
+
+
+FROZEN_KEEP_H = 24 * 400   # a year of hours for the Energy dashboard's past days, and a little over
+
+
+def freeze(frozen: Dict[float, float], hourly_kwh: Dict[float, float], now_key: float,
+           keep_h: int = FROZEN_KEEP_H) -> Dict[float, float]:
+    """Each hour's corrected forecast as it stood at the first pass in that hour; later passes keep it."""
+    out = {h: v for h, v in frozen.items() if h >= now_key - keep_h * 3600}
+    if now_key not in out and now_key in hourly_kwh:
+        out[now_key] = hourly_kwh[now_key]
+    return out
+
+
+def dashboard_hours(corr: Correction, frozen: Dict[float, float], now_key: float) -> Dict[float, float]:
+    """What the Energy dashboard draws: a past hour's forecast as it stood (frozen; the raw forecast
+    for an hour never frozen), never the production that ``hourly_kwh`` carries for it; now onwards
+    the live correction."""
+    past = {**{h: v for h, v in corr.raw_kwh.items() if h < now_key},
+            **{h: v for h, v in frozen.items() if h < now_key}}
+    return {**past, **{h: v for h, v in corr.hourly_kwh.items() if h >= now_key}}

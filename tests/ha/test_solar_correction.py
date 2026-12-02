@@ -204,5 +204,38 @@ def test_past_raw_hours_are_remembered_when_the_entry_drops_them():
     assert arrays[0].raw_kwh.get(H[14]) == 2.0, sorted(arrays[0].raw_kwh)[:3]
 
 
+class _Store:
+    def __init__(self, data=None):
+        self.data, self.saves = data, 0
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.data, self.saves = data, self.saves + 1
+
+
+def test_frozen_hours_persist_and_feed_the_dashboard():
+    from custom_components.load_insights.insights import snow
+    c = coordinator([])
+    c._frozen, c._frozen_store = None, _Store({"hours": {str(H[9]): 0.4}})
+    corr = snow.Correction({H[9]: 1.9, H[12]: 1.1, H[13]: 1.2}, {H[9]: 2.0, H[11]: 2.0, H[12]: 2.0, H[13]: 2.0},
+                           {}, 1.0, None, 0, None, None)
+    out = run(c._freeze_solar(corr, H[12]))
+    assert out == {H[9]: 0.4, H[11]: 2.0, H[12]: 1.1, H[13]: 1.2}, out
+    assert c._frozen_store.saves == 1 and c._frozen_store.data["hours"][str(H[12])] == 1.1
+    run(c._freeze_solar(corr, H[12]))                       # nothing new: not saved again
+    assert c._frozen_store.saves == 1
+
+
+def test_energy_platform_draws_the_dashboard_hours():
+    import custom_components.load_insights.energy as EN
+    keys, data = _sensor_data()
+    data.solar_dashboard = {keys[0]: 0.25}
+    entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=SimpleNamespace(data=data)))
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_get_entry=lambda i: entry))
+    assert list(run(EN.async_get_solar_forecast(hass, "LI"))["wh_hours"].values()) == [250]
+
+
 if __name__ == "__main__":
     run_main(globals())

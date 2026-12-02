@@ -158,6 +158,8 @@ class InsightsData:
     plan: Dict[str, Optional[dict]] = None  # type: ignore[assignment]
     # the corrected solar forecast (insights/snow.py): hourly kWh, the raw beside it, cover, factor, reason
     solar: Optional[snow.Correction] = None
+    # what the Energy dashboard draws: past hours as forecast then (snow.dashboard_hours), never the production
+    solar_dashboard: Optional[Dict[float, float]] = None
     # One forecast per individually metered device, keyed by its statistic id.
     # A device with no statistics yet has no entry, and its sensor stays
     # unavailable rather than showing a forecast of nothing.
@@ -198,6 +200,9 @@ class InsightsCoordinator(DataUpdateCoordinator):
         self._weather_cache: Dict[tuple, tuple] = {}   # (lat, lon, tilt, azimuth) -> (fetched at, snow.Weather)
         self.weather_fetched: Optional[str] = None     # when the snow model's weather last came in, for the sensor
         self._past_raw: Dict[str, Dict[float, float]] = {}   # raw entry -> its hours as last seen, the last ~26 h kept
+        # each hour's corrected forecast as it stood at its first pass (snow.freeze), for the Energy dashboard
+        self._frozen_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.solarfrozen")
+        self._frozen: Optional[Dict[float, float]] = None
 
     def _battery_capacity(self) -> Optional[float]:
         """The capacity sensor's kWh, held at its last good reading while it is
@@ -449,6 +454,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
         # snow on the panels does not change the sun through the windows: the corrected sun plans the
         # battery, the raw sun stays for the rooms, the sun window and the base consumption
         pv, pv_raw = solar.hourly_kwh, solar.raw_kwh
+        solar_dashboard = await self._freeze_solar(solar, floor_hour(now).timestamp())
         soc = _read_number(self.hass, site.battery_soc)
         # Where the pack sits decides which conversions its energy pays for.
         # Only an EXPLICIT setting is used: the layout detection auto-derives
@@ -496,6 +502,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
             site=site, consumption=cons_fc, remainder=rem_fc, computed_at=now,
             soc_history=soc_history,
             solar=solar,
+            solar_dashboard=solar_dashboard,
             remainder_complete_since=complete_since,
             devices_without_statistics=tuple(labels.get(m, m) for m in missing),
             devices=device_fc,
@@ -899,7 +906,19 @@ class InsightsCoordinator(DataUpdateCoordinator):
             return out
         return {float(t) for t, v in soc_history if v is not None and v > full_soc - THROTTLE_SOC_MARGIN}
 
-    async def _solar_correction(self, site: SiteModel, now: datetime, measured: Dict[float, float],
+    async def _freeze_solar(self, solar: snow.Correction, now_key: float) -> Dict[float, float]:
+        """Freeze this hour's corrected forecast (stored, saved only when an hour is added) and return
+        what the Energy dashboard draws. Hours missed while Home Assistant was down fall back to raw."""
+        if self._frozen is None:
+            stored = await self._frozen_store.async_load() or {}
+            self._frozen = {float(k): v for k, v in (stored.get("hours") or {}).items()}
+        frozen = snow.freeze(self._frozen, solar.hourly_kwh, now_key)
+        if now_key in frozen and now_key not in self._frozen:
+            await self._frozen_store.async_save({"hours": {str(k): v for k, v in frozen.items()}})
+        self._frozen = frozen
+        return snow.dashboard_hours(solar, frozen, now_key)
+
+    async def _solar_correction(self,site: SiteModel, now: datetime, measured: Dict[float, float],
                                 soc_history: tuple, opts) -> snow.Correction:
         """The raw forecast with the snow cover and the measured check applied (insights/snow.py); the
         raw forecast passed through, with the reason, whenever it cannot be."""

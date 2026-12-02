@@ -192,5 +192,38 @@ def test_yesterdays_covered_panels_carry_into_the_night():
     assert abs(c.hourly_kwh[H[34]] - 0.1) < 1e-9, c.hourly_kwh[H[34]]
 
 
+def test_past_cover_is_what_the_measurement_implies():
+    # Home 2 Dec: the model said clear all morning, the panels gave nothing - the past cover says so
+    raw = flat(2.0)
+    meas = {H[9]: 0.0, H[10]: 0.5, H[11]: 2.4}
+    c = S.correct([S.Array(30, 180, raw)], weather(48, depth=0.0), meas, set(), NOW)
+    assert (c.cover[H[9]], c.cover[H[10]], c.cover[H[11]]) == (1.0, 0.75, 0.0), (c.cover[H[9]], c.cover[H[10]], c.cover[H[11]])
+    assert c.cover[H[8]] == 0.0                              # no measurement: the model's
+    dark = S.correct([S.Array(30, 180, {**raw, H[9]: 0.01})], weather(48, depth=0.0), meas, set(), NOW)
+    assert dark.cover[H[9]] == 0.0                           # too little forecast to say
+
+
+def test_an_hour_freezes_at_its_first_pass_and_keeps_that_value():
+    f = S.freeze({}, {NOW: 1.5, H[13]: 2.0}, NOW)
+    assert f == {NOW: 1.5}, f
+    f = S.freeze(f, {NOW: 0.4, H[13]: 2.0}, NOW)          # a later pass in the same hour changes nothing
+    assert f == {NOW: 1.5}, f
+    f = S.freeze(f, {H[13]: 0.9}, H[13])
+    assert f == {NOW: 1.5, H[13]: 0.9}, f
+
+
+def test_frozen_hours_older_than_the_keep_are_dropped():
+    f = S.freeze({H[0]: 1.0, H[10]: 1.0}, {NOW: 1.0}, NOW, keep_h=5)
+    assert sorted(f) == [H[10], NOW], sorted(f)
+
+
+def test_dashboard_past_hours_are_the_frozen_forecast_else_raw():
+    # the Energy dashboard compares production with the forecast as it stood, never with production
+    corr = S.Correction({H[9]: 1.2, H[10]: 1.2, NOW: 0.5, H[13]: 0.6}, {H[9]: 2.0, H[10]: 2.0, NOW: 2.0, H[13]: 2.0},
+                        {}, 1.0, None, 0, None, None)
+    out = S.dashboard_hours(corr, {H[10]: 0.7, H[3]: 0.0}, NOW)
+    assert out == {H[3]: 0.0, H[9]: 2.0, H[10]: 0.7, NOW: 0.5, H[13]: 0.6}, out
+
+
 if __name__ == "__main__":
     run_main(globals())
