@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Set, Tuple
 
 SNOWFALL_THRESHOLD_CM = 1.0
 DEPTH_THRESHOLD_M = 0.01
@@ -64,3 +64,120 @@ def cover_series(weather: Weather, tilt_deg: float, hours: Sequence[float],
             cover = max(0.0, cover - slide)
         out[h] = cover
     return out
+
+
+# --- measured check ---------------------------------------------------------
+
+FADE_HOURS = 6
+FACTOR_MIN = 0.3
+FACTOR_MAX = 1.3
+RESET_LOW = 0.3
+RESET_HIGH = 0.8
+CLEAR_COVER = 0.2
+SNOW_LOOKBACK_H = 72
+
+
+@dataclass(frozen=True)
+class Array:
+    tilt_deg: float
+    azimuth_deg: float
+    raw_kwh: Dict[float, float]
+
+
+@dataclass(frozen=True)
+class Correction:
+    hourly_kwh: Dict[float, float]
+    raw_kwh: Dict[float, float]
+    cover: Dict[float, float]
+    factor: float
+    ratio: Optional[float]
+    window_hours: int
+    cover_reset: Optional[str]
+    reason: Optional[str]
+
+
+def measured_ratio(measured_kwh: Dict[float, float], forecast_kwh: Dict[float, float],
+                   throttled: Set[float], now_key: float, window: int = 3,
+                   floor_kwh: float = 0.05) -> Tuple[Optional[float], int]:
+    """Energy-weighted measured / forecast over the last ``window`` usable hours.
+
+    Usable: before ``now_key`` and at most ``FADE_HOURS`` back (older evidence
+    has faded anyway), forecast >= ``floor_kwh``, measured known, not throttled.
+    """
+    got, want, n = 0.0, 0.0, 0
+    for i in range(1, FADE_HOURS + 1):
+        h = now_key - 3600 * i
+        fc = forecast_kwh.get(h, 0.0)
+        m = measured_kwh.get(h)
+        if fc < floor_kwh or m is None or h in throttled:
+            continue
+        got, want, n = got + m, want + fc, n + 1
+        if n == window:
+            break
+    return (got / want, n) if n >= 2 else (None, 0)
+
+
+def _sum(dicts: Sequence[Dict[float, float]]) -> Dict[float, float]:
+    out: Dict[float, float] = {}
+    for d in dicts:
+        for h, v in d.items():
+            out[h] = out.get(h, 0.0) + v
+    return out
+
+
+def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: Dict[float, float],
+            throttled: Set[float], now_key: float, scale: float = 1.0) -> Correction:
+    """Raw forecast x (1 - snow cover) x fading conditions factor, per array, summed.
+
+    ``hourly_kwh`` stays before ``production_scale``; ``scale`` only puts the
+    measured check on the same footing as the planner.
+    """
+    raw = _sum([a.raw_kwh for a in arrays])
+    if not arrays or weather is None:
+        return Correction(dict(raw), raw, {h: 0.0 for h in raw}, 1.0, None, 0, None,
+                          "no raw forecast" if not arrays else "no weather")
+    hours = sorted(set(raw) | set(weather.snowfall_cm))
+    covers = [cover_series(weather, a.tilt_deg, hours) for a in arrays]
+
+    def modelled(cs):
+        return _sum([{h: v * (1 - c[h]) for h, v in a.raw_kwh.items()} for a, c in zip(arrays, cs)])
+
+    scaled_raw = {h: v * scale for h, v in raw.items()}
+    ratio, n = measured_ratio(measured_kwh, scaled_raw, throttled, now_key)
+    reset, factor = None, 1.0
+    if ratio is not None:
+        mod = modelled(covers)
+        win = [now_key - 3600 * i for i in range(1, FADE_HOURS + 1)]
+        want = sum(scaled_raw.get(h, 0.0) for h in win)
+        cover_now = 1 - sum(mod.get(h, 0.0) * scale for h in win) / want if want else 0.0
+        snow_about = weather.snow_depth_m.get(now_key, 0.0) >= DEPTH_THRESHOLD_M or any(
+            weather.snowfall_cm.get(now_key - 3600 * i, 0.0) > 0 for i in range(1, SNOW_LOOKBACK_H + 1))
+        start = None
+        if cover_now < CLEAR_COVER and ratio < RESET_LOW and snow_about:
+            reset, start = "covered", 1 - ratio
+        elif cover_now > CLEAR_COVER and ratio > RESET_HIGH:
+            reset, start = "cleared", 0.0
+        elif cover_now > CLEAR_COVER:
+            # the model says covered and the panels say how much: trust the panels
+            reset, start = "covered", 1 - ratio
+        if start is not None:
+            ahead = [h for h in hours if h > now_key]
+            covers = [{**{h: c[h] for h in hours if h < now_key}, now_key: start,
+                       **cover_series(weather, a.tilt_deg, ahead, start)} for a, c in zip(arrays, covers)]
+            factor = ratio / (1 - start) if start < 1 else 1.0
+        else:
+            f, _ = measured_ratio(measured_kwh, {h: v * scale for h, v in mod.items()}, throttled, now_key)
+            factor = f if f is not None else 1.0
+        factor = min(FACTOR_MAX, max(FACTOR_MIN, factor))
+
+    mod = modelled(covers)
+    out = {}
+    for h, v in mod.items():
+        ahead = (h - now_key) / 3600
+        out[h] = v * (1 + (factor - 1) * max(0.0, 1 - ahead / FADE_HOURS)) if ahead >= 0 else v
+    cover = {}
+    for h in raw:
+        tot = raw[h]
+        cover[h] = (sum(a.raw_kwh.get(h, 0.0) * c.get(h, 0.0) for a, c in zip(arrays, covers)) / tot
+                    if tot else sum(c.get(h, 0.0) for c in covers) / len(covers))
+    return Correction(out, raw, cover, factor, ratio, n, reset, None)

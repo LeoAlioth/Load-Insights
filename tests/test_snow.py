@@ -84,5 +84,92 @@ def test_parse_open_meteo_keys_hours_locally():
     assert w.temp_c[H[0]] == -3.0 and w.poa_wm2[H[0]] == 0.0
 
 
+# --- measured check and the combined correction ---------------------------
+
+NOW = H[12]  # 12:00 local
+
+
+def flat(v, n=48):
+    return {H[i]: v for i in range(n)}
+
+
+def test_ratio_skips_throttled_and_dark_hours():
+    fc = {H[9]: 1.0, H[10]: 0.0, H[11]: 2.0, H[8]: 1.0, H[7]: 0.01}
+    meas = {H[9]: 0.5, H[10]: 0.3, H[11]: 0.0, H[8]: 0.5, H[7]: 0.0}
+    ratio, n = S.measured_ratio(meas, fc, {H[11]}, NOW)
+    assert n == 2 and abs(ratio - 0.5) < 1e-9, (ratio, n)
+    assert S.measured_ratio(meas, {h: 0.0 for h in fc}, set(), NOW) == (None, 0)
+
+
+def test_collapsed_output_under_snow_sets_cover():
+    raw = flat(2.0)
+    w = weather(48, depth=0.05, temp=-5.0, poa=0.0)
+    meas = {H[i]: 0.2 for i in (9, 10, 11)}
+    c = S.correct([S.Array(30, 180, raw)], w, meas, set(), NOW)
+    assert c.cover_reset == "covered", c.cover_reset
+    assert abs(c.cover[NOW] - 0.9) < 1e-9 and abs(c.cover[H[13]] - 0.9) < 1e-9
+    assert abs(c.factor - 1.0) < 1e-9
+    assert abs(c.hourly_kwh[H[13]] - 0.2) < 1e-6, c.hourly_kwh[H[13]]
+
+
+def test_full_output_clears_modelled_cover():
+    raw = flat(2.0)
+    w = weather(48, {0: 3.0}, depth=0.05, temp=-5.0, poa=0.0)
+    meas = {H[i]: 2.0 for i in (9, 10, 11)}
+    c = S.correct([S.Array(30, 180, raw)], w, meas, set(), NOW)
+    assert c.cover_reset == "cleared", c.cover_reset
+    assert abs(c.hourly_kwh[H[14]] - 2.0) < 1e-9 and abs(c.factor - 1.0) < 1e-9
+
+
+def test_conditions_factor_fades_and_clamps():
+    raw = flat(2.0)
+    w = weather(48, depth=0.0)
+    c = S.correct([S.Array(30, 180, raw)], w, {H[i]: 1.2 for i in (9, 10, 11)}, set(), NOW)
+    assert c.cover_reset is None and abs(c.factor - 0.6) < 1e-9, (c.cover_reset, c.factor)
+    assert abs(c.hourly_kwh[NOW] - 1.2) < 1e-9
+    assert abs(c.hourly_kwh[H[15]] - 1.6) < 1e-9
+    assert abs(c.hourly_kwh[H[18]] - 2.0) < 1e-9
+    assert c.hourly_kwh[H[10]] == 2.0  # past hours: cover only
+    hi = S.correct([S.Array(30, 180, raw)], w, {H[i]: 6.0 for i in (9, 10, 11)}, set(), NOW)
+    assert hi.factor == 1.3
+
+
+def test_ratio_is_against_the_scaled_forecast():
+    raw = flat(2.0)
+    c = S.correct([S.Array(30, 180, raw)], weather(48, depth=0.0), {H[i]: 1.6 for i in (9, 10, 11)}, set(), NOW, scale=0.8)
+    assert abs(c.factor - 1.0) < 1e-9 and c.cover_reset is None
+
+
+def test_old_hours_do_not_count():
+    # yesterday afternoon's miss says nothing about this morning
+    raw = flat(2.0)
+    c = S.correct([S.Array(30, 180, raw)], weather(48, depth=0.0), {H[i]: 0.2 for i in (2, 3, 4)}, set(), NOW)
+    assert c.factor == 1.0 and c.window_hours == 0
+
+
+def test_two_arrays_with_their_own_tilt():
+    flat_a, steep = flat(1.0), flat(1.0)
+    w = weather(48, {0: 3.0}, depth=0.05, temp=[-5.0] + [3.0] * 47, poa=[0.0] + [400.0] * 47)
+    c = S.correct([S.Array(10, 180, flat_a), S.Array(60, 180, steep)], w, {}, set(), H[1])
+    lo = S.correct([S.Array(10, 180, flat_a)], w, {}, set(), H[1])
+    hi = S.correct([S.Array(60, 180, steep)], w, {}, set(), H[1])
+    assert hi.hourly_kwh[H[3]] > lo.hourly_kwh[H[3]]
+    assert abs(c.hourly_kwh[H[3]] - (lo.hourly_kwh[H[3]] + hi.hourly_kwh[H[3]])) < 1e-12
+
+
+def test_no_weather_passes_raw_through():
+    a, b = flat(1.0), flat(0.5)
+    c = S.correct([S.Array(30, 180, a), S.Array(30, 90, b)], None, {}, set(), NOW)
+    assert c.hourly_kwh[NOW] == 1.5 and c.reason == "no weather"
+
+
+def test_partial_output_under_modelled_cover_follows_the_measurement():
+    # model says fully covered, panels make half: the next hours must not stay at zero
+    raw = flat(2.0)
+    w = weather(48, {0: 3.0}, depth=0.05, temp=-5.0, poa=0.0)
+    c = S.correct([S.Array(30, 180, raw)], w, {H[i]: 1.0 for i in (9, 10, 11)}, set(), NOW)
+    assert c.cover_reset == "covered" and abs(c.hourly_kwh[H[13]] - 1.0) < 1e-9, (c.cover_reset, c.hourly_kwh[H[13]])
+
+
 if __name__ == "__main__":
     run_main(globals())
