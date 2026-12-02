@@ -39,6 +39,33 @@ def test_slides_at_pvlib_rate_when_warm_enough():
     assert c[H[11]] == 0.0, c[H[11]]
 
 
+def test_clearing_speeds_up_once_part_of_the_panel_is_bare():
+    # 2 Dec at Kozolec (hand-cleaned, ~11 % bare at 10:00): cover 0.89 -> 0.35 at 11:00 (650 W/m2) -> clear by 12:00
+    w = weather(3, temp=[-5.3, -4.1, -2.6], poa=[498.0, 650.0, 722.0])
+    c = S.cover_series(w, 36, H[:3], start_cover=0.89)
+    assert 0.1 < c[H[1]] < 0.4 and c[H[2]] == 0.0, c
+
+
+def test_more_bare_clears_faster_in_the_same_sun():
+    w = weather(1, temp=-4.0, poa=650.0)
+    drop = {s: s - S.cover_series(w, 36, H[:1], start_cover=s)[H[0]] for s in (0.95, 0.7)}
+    assert drop[0.7] > drop[0.95] + 0.1, drop
+
+
+def test_fully_covered_panels_start_at_the_pvlib_rate_even_in_strong_sun():
+    # nothing bare yet: only Marion's slide can open the first gap
+    w = weather(1, temp=-4.0, poa=650.0)
+    c = S.cover_series(w, 36, H[:1], start_cover=1.0)
+    assert abs(c[H[0]] - (1 - 0.197 * math.sin(math.radians(36)))) < 1e-9, c
+
+
+def test_weak_sun_keeps_the_pvlib_rate():
+    # 28 Nov - 1 Dec: ~250-310 W/m2 at -1 to -6 C, the panels stayed covered for days
+    w = weather(2, temp=[-1.5, -1.5], poa=[310.0, 310.0])
+    c = S.cover_series(w, 36, H[:2], start_cover=1.0)
+    assert abs(c[H[0]] - (1 - 0.197 * math.sin(math.radians(36)))) < 1e-9, c
+
+
 def test_no_slide_when_cold_and_dark():
     c = S.cover_series(weather(6, {0: 2.0}, temp=-5.0, poa=0.0), 30, H[:6])
     assert c[H[5]] == 1.0, c

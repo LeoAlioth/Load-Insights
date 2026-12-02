@@ -18,6 +18,24 @@ SNOWFALL_THRESHOLD_CM = 1.0
 DEPTH_THRESHOLD_M = 0.01
 SLIDING_COEFFICIENT = 0.197  # pvlib default; learning it per site is a follow-up
 SLIDE_M = -80.0  # W/m2/C, Marion's sliding condition
+# Clearing feeds on itself: bare cells take in the sun, warm the panel and loosen the snow left on it
+# from below. The bare share x grows logistically, logit(x) rising by GROWTH x (poa - SUN_FLOOR) per
+# hour, never slower than Marion's slide (which opens the first gap). Fitted at Kozolec: 2 Dec, hand-
+# cleaned to ~11 % bare, went 0.11 -> 0.65 -> ~1 bare at 650 / 722 W/m2 (-4 C); 28 Nov - 1 Dec
+# (peaks 250-314 W/m2) stayed covered. The floor sits between those (judgement within 314-498).
+SUN_FLOOR_WM2 = 450.0
+CLEAR_GROWTH = 0.0135  # per hour per W/m2 above the floor
+BARE_SNAP = 0.99  # this bare counts as clear: the logistic never reaches 1 by itself
+
+
+def _clear_step(cover: float, slide: float, poa: float) -> float:
+    x = 1 - cover
+    grown = x
+    if 0 < x < 1 and poa > SUN_FLOOR_WM2:
+        e = math.exp(CLEAR_GROWTH * (poa - SUN_FLOOR_WM2))
+        grown = x * e / (1 - x + x * e)
+    x = max(x + slide, grown)
+    return 0.0 if x >= BARE_SNAP else 1 - x
 
 
 @dataclass(frozen=True)
@@ -61,7 +79,7 @@ def cover_series(weather: Weather, tilt_deg: float, hours: Sequence[float],
         elif depth is not None and depth < DEPTH_THRESHOLD_M:
             cover = 0.0
         elif temp is not None and poa is not None and temp > poa / SLIDE_M:
-            cover = max(0.0, cover - slide)
+            cover = _clear_step(cover, slide, poa)
         out[h] = cover
     return out
 
