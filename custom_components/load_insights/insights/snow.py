@@ -180,7 +180,10 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
     out = {}
     for h, v in mod.items():
         ahead = (h - now_key) / 3600
-        out[h] = v * (1 + (factor - 1) * max(0.0, 1 - ahead / FADE_HOURS)) if ahead >= 0 else v
+        if ahead >= 0:
+            out[h] = v * (1 + (factor - 1) * max(0.0, 1 - ahead / FADE_HOURS))
+        else:   # an hour that is over: what came in, back on the raw footing
+            out[h] = measured_kwh[h] / scale if h in measured_kwh and scale > 0 else v
     cover = {}
     for h in raw:
         tot = raw[h]

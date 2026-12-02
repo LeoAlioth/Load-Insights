@@ -112,6 +112,16 @@ def test_collapsed_output_under_snow_sets_cover():
     assert abs(c.hourly_kwh[H[13]] - 0.2) < 1e-6, c.hourly_kwh[H[13]]
 
 
+def test_hours_already_over_carry_what_was_measured():
+    # today's total is the day's best estimate: what came in, plus the corrected rest
+    raw = flat(2.0)
+    meas = {H[i]: 1.2 for i in (9, 10, 11)}
+    c = S.correct([S.Array(30, 180, raw)], weather(48, depth=0.0), meas, set(), NOW)
+    assert c.hourly_kwh[H[10]] == 1.2 and c.hourly_kwh[H[8]] == 2.0, (c.hourly_kwh[H[10]], c.hourly_kwh[H[8]])
+    half = S.correct([S.Array(30, 180, raw)], weather(48, depth=0.0), meas, set(), NOW, scale=0.5)
+    assert abs(half.hourly_kwh[H[10]] - 2.4) < 1e-9     # back on the raw footing, as the planner scales it
+
+
 def test_full_output_clears_modelled_cover():
     raw = flat(2.0)
     w = weather(48, {0: 3.0}, depth=0.05, temp=-5.0, poa=0.0)
@@ -129,7 +139,7 @@ def test_conditions_factor_fades_and_clamps():
     assert abs(c.hourly_kwh[NOW] - 1.2) < 1e-9
     assert abs(c.hourly_kwh[H[15]] - 1.6) < 1e-9
     assert abs(c.hourly_kwh[H[18]] - 2.0) < 1e-9
-    assert c.hourly_kwh[H[10]] == 2.0  # past hours: cover only
+    assert c.hourly_kwh[H[10]] == 1.2 and c.hourly_kwh[H[8]] == 2.0  # past hours: measured, else cover only
     hi = S.correct([S.Array(30, 180, raw)], w, {H[i]: 6.0 for i in (9, 10, 11)}, set(), NOW)
     assert hi.factor == 1.3
 
