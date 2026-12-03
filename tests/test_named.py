@@ -144,16 +144,18 @@ def test_a_name_left_without_its_loads_vanishes_into_the_name_they_wear():
     assert vanished(lambda: fleet.rename(("", 10), None)) == {}              # forgotten: into nothing
 
 
-def test_an_adoption_brings_the_old_loads_hours():
+def test_an_adoption_keeps_each_loads_hours_under_the_one_name():
+    """INS-22: the old load keeps the name, so its hours stay its own and the name's are both, each once."""
     det = D.Detector()
     det.pairs += [_pair(9, "Washer", successor_id=10, hourly={NOW - 2 * H: 300.0, NOW - H: 100.0}),
                        _pair(10, hourly={NOW - H: 50.0, NOW: 80.0}, older={NOW - 20 * 86400: 40.0})]
     det.pairs[0].older = {NOW - 30 * 86400: 70.0}         # named since the carry was due
     assert det.adopt(10) == "Washer"
     old, heir = det.pairs
-    assert heir.hourly == {NOW - 2 * H: 300.0, NOW - H: 150.0, NOW: 80.0} and old.hourly == {}
-    assert heir.older == {NOW - 30 * 86400: 70.0, NOW - 20 * 86400: 40.0} and old.older == {}
-    assert det.hourly_by_name("Washer") == heir.hourly
+    assert old.name == heir.name == "Washer"
+    assert heir.hourly == {NOW - H: 50.0, NOW: 80.0} and old.hourly == {NOW - 2 * H: 300.0, NOW - H: 100.0}
+    assert heir.older == {NOW - 20 * 86400: 40.0} and old.older == {NOW - 30 * 86400: 70.0}
+    assert det.hourly_by_name("Washer") == {NOW - 2 * H: 300.0, NOW - H: 150.0, NOW: 80.0}
 
 
 def test_a_vanished_names_history_is_carried_onto_an_existing_meter():

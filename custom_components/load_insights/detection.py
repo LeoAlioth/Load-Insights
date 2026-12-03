@@ -1975,7 +1975,10 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         self.samples_read += sum(len(rows) for rows in samples.values())
         until = self.fleet.ingest(samples, sub_samples, q, sub_q, end.timestamp(), pv, dict(self.q_quantum), single,
                                   switches or None, numbers or None, inputs or None,
-                                  {n: dict(v) for n, v in self.sub_q_quantum.items()}, self.volts or None)
+                                  {n: dict(v) for n, v in self.sub_q_quantum.items()},
+                                  # the voltages less the recorder's start-of-window copy, as the power (INS-40): a
+                                  # copy at every pass's start sat in the medians of the steps beside it (_volts_at)
+                                  {n: without_window_start(v, start.timestamp()) for n, v in self.volts.items()} or None)
         self.fleet.advance(until)
         # every step, live too (streaming spec step 4): each part of it runs only when its input changed - the
         # successors when a filing moved the library, the edges' trim and the pairs' ageing once an hour

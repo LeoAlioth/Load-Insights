@@ -454,13 +454,13 @@
                 "description": "{detail}",
                 "menu_options": {
                     "naming_name": "Poimenuj",
-                    "naming_adopt": "Premakni ime {was} sem",
+                    "naming_adopt": "Daj mu tudi ime {was}",
                     "naming_forget": "Pozabi ime {name}",
                     "naming_list": "Nazaj na seznam"
                 },
                 "menu_option_descriptions": {
                     "naming_name": "Vpišite ime, da dobi svoje entitete.",
-                    "naming_adopt": "Stari vnos obdrži zgodovino, a ne nosi več imena. Njegova energija se ne prišteje temu - to sta dve vedenji ene naprave, ne en števec."
+                    "naming_adopt": "Oba vnosa nosita ime, dve vedenji ene naprave: stari obdrži svojo zgodovino, energija vsakega se pod imenom šteje enkrat."
                 }
             },
             "naming_name": {

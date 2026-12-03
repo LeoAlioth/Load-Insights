@@ -718,7 +718,9 @@ def run(args, transform=None, say=print):
                                 for n, spans in switch_spans.items()} or None,
                       numbers={n: held(rows, t, e) for n, rows in drivers.items()} or None,
                       inputs={n: held(rows, t, e) for n, rows in inputs.items()} or None,
-                      volts={n: {p: cut(rows, t, e) for p, rows in byp.items()} for n, byp in grid_v.items()} or None)
+                      # the voltages without the window-start copy too, as the runner hands them (INS-40)
+                      volts={n: D.without_window_start({p: cut(rows, t, e) for p, rows in byp.items()}, t)
+                             for n, byp in grid_v.items()} or None)
         if e >= restart_at:
             fleet = restarted(fleet)
             restart_at = e + restart_s

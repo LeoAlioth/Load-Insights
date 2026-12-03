@@ -15,8 +15,10 @@ production-style replays of Home's and Kozolec's last ten days
 """
 from __future__ import annotations
 
+import statistics
+
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .classify import COOKING, HEATER, WORKSHOP
 
@@ -88,6 +90,8 @@ class Facts:
     appliance: Optional[str] = None
     named: Optional[str] = None           # its name now, if any (an owner's, or ours)
     metered: bool = False                 # a metered device sits behind it: never touched
+    power_mad: Optional[float] = None     # its watts' spread across sightings, per phase (Pair.power_mad) - INS-22's band
+    noise: Optional[float] = None         # its phase's measured noise (PhaseState.noise) - INS-22's band
 
 
 @dataclass(frozen=True)
@@ -204,20 +208,23 @@ def alike(a: dict, b: dict, watts: float = SAME_WATTS, duration: Optional[float]
     return True
 
 
-def tick(cands: Dict[str, Candidate], seen: Dict[str, Facts], day: str) -> Dict[str, Candidate]:
-    """One hourly check on ``day`` (ISO date): every candidate key in ``seen``
+def tick(cands: Dict[str, Candidate], seen: Dict[str, Facts], day: str,
+         judge: Callable[[Facts], Optional[str]] = lambda f: recognise(f).kind) -> Dict[str, Candidate]:
+    """One check on ``day`` (ISO date): every candidate key in ``seen``
     (its Facts now) clears or misses; a day counts once, and clearing wins over
     missing on the same day. Keys not in ``seen`` (gone or named by someone
-    else) are dropped. Returns the new candidates; the input is not changed."""
+    else) are dropped. ``judge`` says what a load clears as (the recogniser's
+    kind; a fragment join's ``join:<name>``, INS-22) - another answer starts the
+    days again. Returns the new candidates; the input is not changed."""
     out: Dict[str, Candidate] = {}
     for key, f in seen.items():
-        verdict = recognise(f)
+        kind = judge(f)
         c = Candidate.from_dict(cands[key].to_dict()) if key in cands else None
-        if verdict.kind is None and c is None:
+        if kind is None and c is None:
             continue
-        if c is None or (verdict.kind is not None and verdict.kind != c.kind):
-            c = Candidate(verdict.kind) if verdict.kind else c
-        if verdict.kind is not None:
+        if c is None or (kind is not None and kind != c.kind):
+            c = Candidate(kind) if kind else c
+        if kind is not None:
             if day not in c.days:
                 c.days = (c.days + [day])[-KEEP_DAYS:]
             c.missed = []                                  # a clear day ends a streak of misses
@@ -302,6 +309,83 @@ def decide(facts: Dict[str, Facts], cands: Dict[str, Candidate], marks: Dict[str
     return out
 
 
+# ---------------------------------------------------------------- joining a fragment (INS-22)
+# The detector splits one fridge over several signatures (Kozolec's two over ~30, Andrej's over #72, #8, #37, #89);
+# a piece that can only be part of a NAMED fridge takes its name, so its energy counts toward it (a name is a family).
+JOIN_MADS = 3.0                    # the band: this many of the named fridge's power_mad, or the phase's noise if wider
+                                   # (no ceiling in % of its watts: 10 / 15 / 20 % / none benched alike, 2026-12-02)
+JOIN_MIN_RUNS = FRIDGE_MIN_RUNS // 4   # runs of the piece in the windows (the last DAYS_TO_NAME repaired days), none
+                                   # of them with the fridge running
+
+
+def overlaps(a: Sequence[Tuple[float, float]], b: Sequence[Tuple[float, float]]) -> int:
+    """In how many pairs of their run windows two loads ran at once (Detector._overlaps's test, on windows)."""
+    return sum(1 for s1, e1 in a for s2, e2 in b if s1 < e2 and s2 < e1)
+
+
+def one_compressor_beside(mine: Sequence[Tuple[float, float]], its: Sequence[Tuple[float, float]]) -> bool:
+    """Do the fridge's own run windows ``its`` show one compressor cycling, with ``mine`` filling its missing cycles?
+    Measured on the windows, no new constant: its runs never overlap one another (one compressor cannot run twice
+    at once - Kozolec's two fridges under one signature do); they repeat regularly, start to start (median absolute
+    deviation over the median within FRIDGE_MAX_JITTER, the recogniser's own bar); at least JOIN_MIN_RUNS of the
+    piece's runs fall between the fridge's first and last run (a piece only before or after it says nothing about
+    running with it); and no more of them than the cycles missing from the fridge's runs (one compressor runs once a
+    cycle, another load as often as it likes). A signature holding a small, scattered share of its fridge shows no
+    cycle to fill (Home's kitchen fridge, grid sig 589 with 0.16 of its 1.18 kWh, took three other loads on the
+    bench, 2026-12-02). Bench 2026-12-03 (Home replay; every pair of unnamed signatures with >= JOIN_MIN_RUNS windows
+    on one meter and phase, within the band and never overlapping, one standing in as the named fridge - all of them
+    other loads): 528 pairs (73.13 kWh) join on the overlap test alone, 4 (0.58 kWh) with this; a real ~65 W
+    Mansarda compressor (Mansarda sigs 820 + 1018 + 1459) split at random into a named share and a piece of
+    20-50 % joins in 147 of 173 splits."""
+    its = sorted(its)
+    if len(its) < 3 or any(b[0] < a[1] for a, b in zip(its, its[1:])):
+        return False
+    every = [b[0] - a[0] for a, b in zip(its, its[1:])]
+    period = statistics.median(every)
+    if period <= 0 or statistics.median([abs(x - period) for x in every]) / period > FRIDGE_MAX_JITTER:
+        return False
+    among = sum(1 for s, _ in mine if its[0][1] <= s and s < its[-1][0])
+    # ...and no more of them than the cycles missing from the fridge's own run (a start-to-start of k cycles leaves
+    # k - 1 for the piece): one compressor runs once a cycle, another load as often as it likes
+    cycle = sorted(every)[len(every) // 4]            # its lower quartile: back-to-back runs, the share it holds whole
+    missing = sum(max(0, round(x / cycle) - 1) for x in every)
+    return JOIN_MIN_RUNS <= among <= missing
+
+
+def join_band(n: Facts) -> float:
+    """Watts a piece may differ from named fridge ``n``: its own spread, or its phase's noise where wider."""
+    return max(JOIN_MADS * (n.power_mad or 0.0), n.noise or 0.0)
+
+
+def join_target(f: Facts, named: Sequence[Tuple[str, Facts]], windows: Optional[Dict[str, List[Tuple[float, float]]]],
+                tombs: Iterable[Tombstone] = ()) -> Optional[str]:
+    """The named fridge or freezer ``f`` is a piece of, or None. ``named`` is (name, Facts) of every pair wearing a
+    fridge's name (several per name: one name, one candidate); ``windows`` the run windows of ``f`` (by
+    ``key_of(f.ref)``) and of each name (by name) - None skips the overlap test and counts the pair's runs instead
+    (the bench's exports carry no windows).
+    All of: ``f`` unnamed, not metered, not buried; the same meter and phases; watts within ``join_band``; at
+    least JOIN_MIN_RUNS runs, none with the fridge, in among the fridge's own regular runs (``one_compressor_beside``);
+    exactly one name passing (ambiguous - Kozolec's two fridges - joins neither). A heating element is never
+    a candidate: HEATER_MIN_WATTS sits above every fridge's band."""
+    if f.named or f.metered or buried(f, FRIDGE_KIND, tombs):
+        return None
+    mine = None if windows is None else windows.get(key_of(f.ref)) or []
+    if (f.count if mine is None else len(mine)) < JOIN_MIN_RUNS:
+        return None
+    fits = set()
+    for name, n in named:
+        if n.ref[0] != f.ref[0] or n.phases != f.phases or abs(f.watts - n.watts) > join_band(n):
+            continue
+        # never ran at once - which says something only while the fridge itself ran (Home's kitchen fridge, its head
+        # pair without a run in the last three days, took 11-15 pieces of other loads on the bench, 2026-12-02)
+        # ...and the fridge's own runs one regular compressor, the piece's in among them (2026-12-03)
+        if mine is not None and (len(windows.get(name) or []) < JOIN_MIN_RUNS or overlaps(mine, windows[name])
+                                 or not one_compressor_beside(mine, windows[name])):
+            continue
+        fits.add(name)
+    return fits.pop() if len(fits) == 1 else None
+
+
 # ---------------------------------------------------------------- the Energy dashboard
 def plan_dashboard(devices: Sequence[dict], wanted: Dict[str, str], added: Sequence[str],
                    declined: Sequence[str] = (), rates: Optional[Dict[str, str]] = None,
@@ -355,14 +439,15 @@ def key_of(ref: Tuple[str, int]) -> str:
     return f"{ref[0]}#{ref[1]}"
 
 
-def facts_of(ref: Tuple[str, int], pair) -> Facts:
-    """The Facts of a ``Pair`` (duck-typed: this module imports no detector)."""
+def facts_of(ref: Tuple[str, int], pair, noise: Optional[float] = None) -> Facts:
+    """The Facts of a ``Pair`` (duck-typed: this module imports no detector); ``noise`` its phase's."""
     g = pair.guess()
     return Facts(ref=ref, phases=pair.phases, watts=float(pair.watts), duration_s=float(pair.duration_s),
                  interval_s=pair.interval_s, count=pair.count, span_days=max(0.0, pair.last_seen - pair.first_seen) / 86400.0,
                  evidence=pair.evidence, hour_wh=list(pair.hour_wh), day_wh=list(pair.day_wh),
                  level_count=pair.level_count, interval_mad=pair.interval_mad, guess_kind=g.kind,
-                 guess_confidence=g.confidence, appliance=g.appliance, named=pair.name)
+                 guess_confidence=g.confidence, appliance=g.appliance, named=pair.name,
+                 power_mad=getattr(pair, "power_mad", None), noise=noise)
 
 
 def reconcile(marks: Dict[str, dict], present: Iterable[str]) -> Tuple[Dict[str, dict], List[Tombstone]]:

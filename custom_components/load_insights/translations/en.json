@@ -454,13 +454,13 @@
                 "description": "{detail}",
                 "menu_options": {
                     "naming_name": "Name it",
-                    "naming_adopt": "Move the name {was} here",
+                    "naming_adopt": "Give it the name {was} too",
                     "naming_forget": "Forget the name {name}",
                     "naming_list": "Back to the list"
                 },
                 "menu_option_descriptions": {
                     "naming_name": "Type a name to give it entities of its own.",
-                    "naming_adopt": "The old entry keeps its history but stops carrying the name. Its energy is not added to this one - they are two behaviours of one appliance, not one meter."
+                    "naming_adopt": "Both entries carry the name, two behaviours of one appliance: the old one keeps its history, and each one's energy counts once under the name."
                 }
             },
             "naming_name": {

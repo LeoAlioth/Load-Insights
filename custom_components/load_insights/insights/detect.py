@@ -1100,6 +1100,9 @@ MATCH_PF_TOL = 0.15
 # runs are filed: a house run waits for its meters at most MATCH_PATIENCE_S,
 # the grid is read at most METER_WAIT_CAP_S behind them.
 REPAIR_DAY_S = 86400.0
+# INS-22: how many repaired days of run windows each signature keeps (Detector.day_windows) - the auto-naming
+# hysteresis's days (autoname.DAYS_TO_NAME), over which a fragment must never have run with the fridge it joins
+DAY_WINDOWS_DAYS = 3
 REPAIR_FLOOR_SHARE = 0.1
 # ...and booked again the other way: a regular cycler (a fridge, a freezer) whose runs the day's log shows a
 # hole in - more than RECOVER_GAP_FACTOR of its own periods between two starts - is looked for in the day's
@@ -2542,6 +2545,17 @@ class PhaseState:
         silence - see SUSTAIN_CADENCES and stand_in - which teaches nothing about it."""
         if self.last_ts is not None and ts <= self.last_ts:
             return []
+        if self.floor_zero and not self.zero_is_off and w == 0.0 and not held:
+            # INS-40: a house reading of exactly 0 is the meter coming back from a
+            # dropout (Home's M1 reads -0.0 on all three phases after a ~70 s
+            # silence, twice a day; the third site's alike), not every load
+            # stopping - as _note_minimum already reads it: no reading at all,
+            # the value before it held. Held, not dropped: a dropped reading left last_ts
+            # behind, and where a pass ended then changed what came next (the replay's
+            # slicing invariance broke, 10,475 Home sessions, 2026-12-02)
+            if self.last_w is None:
+                return []
+            w = self.last_w
         if (not held and self.level is not None and len(self.pending) >= SUSTAIN_SAMPLES
                 and ts - self.pending[0][0] >= self.latency() + SAME_UPDATE_S - 1e-6
                 and len(self._held()) > SUSTAIN_SAMPLES
@@ -3812,7 +3826,13 @@ class PhaseState:
             band = math.hypot(band, expect * ratio[1])
         alike = fall_similarity(expect, watts, band)
         pick, rest_of = None, o.watts - o.down
-        held = [d for d in self.held_drops if d[0] > o.since]
+        # INS-40: a drop held since the run started is ITS level change only where
+        # the drop's group came above chance while the run's group ran (partner
+        # evidence) - else every unmatched fall on the phase in a long run's
+        # lifetime is a step down it can take, and two of them let any small fall
+        # end it (Susilna's 287 W base, 10-08 23:08: drops of 138 + 129 W, an 11 W fall)
+        held = [d for d in self.held_drops if d[0] > o.since and lib is not None and o.cluster is not None
+                and d[2] is not None and lib.partner_evidence(o.cluster, d[2]) > 0]
         for combo in [[d] for d in held] + [[a, b] for k, a in enumerate(held) for b in held[k + 1:]]:
             left_w = o.watts - o.down - sum(d[1] for d in combo)
             if left_w <= 0:
@@ -5512,8 +5532,11 @@ class Detector:
     # where a meter's own fall was all of it: the stop pairs at the owner's size,
     # as the run was booked at the owner's rise (_declare) - read once
     placed_fall: Optional[tuple] = field(default=None, repr=False, compare=False, metadata=DERIVED)
-    # the inverters' move across each recent step, by (phase, since): ANGLE_GRADED's trust
-    _pv_at: Dict[tuple, float] = field(default_factory=dict, repr=False, compare=False, metadata=DERIVED)
+    # the inverters' move across each recent step, by (phase, since): ANGLE_GRADED's trust. Stored for the
+    # steps still waiting for their event (INS-40): a restart between a step's declaration and its event lost
+    # it, the step was classified trusting its angle whole, and filed in another group (Home hidden, RESTART=1:
+    # a 26 W rise 6 s before a restart, 10-05 12:52, then 19,428 sessions; 2026-12-03)
+    _pv_at: Dict[tuple, float] = field(default_factory=dict, repr=False, compare=False)
     _segs: Dict[str, list] = field(default_factory=dict, repr=False, compare=False)
     # each group's size density between steps: [the histogram, its keys' order, first bin, density] - see _valleys
     _dens: Dict[str, list] = field(default_factory=dict, repr=False, compare=False)
@@ -5523,6 +5546,9 @@ class Detector:
     # first read (_day_from, None: kept by no one); stored, as the fleet's _repaired_to is
     _day_from: Optional[float] = field(default=None, repr=False, compare=False, metadata=DERIVED)
     _day_log: List[Run] = field(default_factory=list, repr=False, compare=False)
+    # INS-22: signature id -> the run windows of the last DAY_WINDOWS_DAYS repaired days (Fleet._repair), for the
+    # fragment join's "never ran at once" (autoname.join_target); stored, an old library loads with none
+    day_windows: Dict[int, List[Tuple[float, float]]] = field(default_factory=dict, repr=False, compare=False)
     # per phase (times, watts) of the readings the daily repair still needs, as two
     # array('d') columns: a tuple a reading was six times the memory (Home's grid
     # ~370,000 readings in two days, 26 MiB as tuples; 2026-10-30)
@@ -7974,31 +8000,19 @@ class Detector:
         return None
 
     def adopt(self, pair_id: int) -> Optional[str]:
-        """Move a name onto the pair that replaced its load.
+        """Put a name on the pair that replaced its load, too.
 
-        The old fingerprint keeps its own history - a kiln that drew 5.9 kW
-        really did draw it - but stops carrying a name nothing matches any
-        more. Its ENERGY comes along, as carried_wh rather than folded into
-        the hour and weekday charts: the meter must not step backwards when a
-        name moves, or Home Assistant reads it as a reset, while the charts
-        should still describe this behaviour rather than an average of two.
-        Its hours by the clock come along too, so the name's statistics keep
-        the old fingerprint's days (insights.named.plan_rewrite)."""
+        Both signatures keep the name (the owner, 2026-10-20; INS-22): one
+        name is one family, so each one's energy and hours count once under
+        it and nothing is carried over - the meter cannot step backwards (Home
+        Assistant reads that as a reset) since the old one's energy stays in
+        the name. Each keeps its own charts and history."""
         old = self.predecessor_of(pair_id)
         if old is None or not old.name:
             return None
         name = old.name
-        heir = next((s for s in self.pairs if s.id == pair_id), None)
-        if heir is None:
+        if not any(s.id == pair_id for s in self.pairs):
             return None
-        heir.carried_wh += old.energy_wh
-        for mine, theirs in ((heir.hourly, old.hourly), (heir.older, old.older), (heir.recovered, old.recovered)):
-            for hour, wh in theirs.items():
-                mine[hour] = mine.get(hour, 0.0) + wh
-            theirs.clear()
-        for m in self.signature_of(old):
-            m.name = None
-            self._touch(m.id)
         old.successor_id = None
         self.rename(pair_id, name)
         return name
@@ -8040,6 +8054,7 @@ class Detector:
                 # the day's runs and readings, for the day's repair (Fleet._repair): what a restart mid-day must not lose
                 "rejudge": sorted(self._rejudge), "rejudge_all": self._rejudge_all,
                 "day_log": [x.to_dict() for x in self._day_log],
+                "day_windows": {str(k): [[_trim(s, 1), _trim(e, 1)] for s, e in w] for k, w in self.day_windows.items()},
                 "day_rows": {ph: _rows_trimmed(zip(*cols), 3, 1) for ph, cols in self._day_rows.items()},
                 # the size density kept between steps, as it stands: worked out afresh it can differ by a float's last
                 # digit, and a valley cut on a plateau then lands elsewhere (see Detector._valleys)
@@ -8048,6 +8063,9 @@ class Detector:
                 # each group's segments as last cut (at its last step): _likely_meter reads those of groups it has not just stepped
                 "segs": {g: [list(x) for x in segs] for g, segs in self._segs.items()},
                 "clock": self._clock, "moved": {str(k): v for k, v in self._moved.items()},
+                # the inverters' move across the steps still waiting for their event (_classify_step's trust)
+                "pv_at": [[p, t, x] for (p, t), x in self._pv_at.items()
+                          if any(m["ph"] == p and m["since"] == t for m in self._pending)],
                 # a library without this key is retaken once on loading: Detector.retake_fragments
                 "fragments_retaken": True,
                 }
@@ -8104,9 +8122,11 @@ class Detector:
                                 [float(x) for x in st["dens"]], None]
         det._segs = {g: [tuple(x) for x in segs] for g, segs in (d.get("segs") or {}).items()}
         det._day_log = [Run.from_dict(x) for x in d.get("day_log") or []]
+        det.day_windows = {int(k): [(float(s), float(e)) for s, e in w] for k, w in (d.get("day_windows") or {}).items()}
         det._day_rows = {ph: (array("d", (r[0] for r in rows)), array("d", (r[1] for r in rows)))
                          for ph, rows in (d.get("day_rows") or {}).items()}
         det._clock = d.get("clock")
+        det._pv_at = {(p, t): x for p, t, x in d.get("pv_at") or []}
         det._moved = {int(k): int(v) for k, v in (d.get("moved") or {}).items()}
         det._assign_signatures()
         if "rejudge_all" in d:
@@ -8715,6 +8735,13 @@ class Fleet:
             _hint_split(det)
             det.mix_daily()                  # the groups' one-or-two tests and joins (run lifecycle)
             det._join_signatures()             # pairs on a shared rise or fall group (_join_shared_stops / _starts)
+            # ...and the day's run windows per signature as it now stands, the last DAY_WINDOWS_DAYS days (INS-22)
+            for s in log:
+                pair = det.pair_of(s)
+                if pair is not None:
+                    det.day_windows.setdefault(pair.signature, []).append((s.start, s.end))
+            cut = b - DAY_WINDOWS_DAYS * REPAIR_DAY_S
+            det.day_windows = {k: kept for k, w in det.day_windows.items() if (kept := [x for x in w if x[1] > cut])}
 
     def _wait_of(self, name: str) -> float:
         """How far behind the meters inside it a meter is read: its own
@@ -10823,8 +10850,14 @@ class Fleet:
         if not rows:
             return None
         i = bisect.bisect_left(rows, (t, -math.inf))
+        # after a step, only up to the clock: a pass hands over its voltages to its end, and a step classified
+        # near it read fewer of the 30 s than one mid-pass - its group's k (_volt_k) then hung on where passes
+        # ended (Home hidden, SLICE 6 vs 1: 8,767 sessions, 2026-12-03). The detector's own clock (the readings',
+        # not the fleet's, which carries the learned wait): everything up to it is always in
+        clock = self._det(name)._clock
+        hi = t + STEP_VOLT_WIN_S if clock is None else min(t + STEP_VOLT_WIN_S, clock)
         xs = [v for _, v in (rows[bisect.bisect_left(rows, (t - STEP_VOLT_WIN_S, -math.inf)):i] if before
-                             else rows[i:bisect.bisect_right(rows, (t + STEP_VOLT_WIN_S, math.inf))])]
+                             else rows[i:bisect.bisect_right(rows, (hi, math.inf))])]
         return statistics.median(xs) if xs else None
 
     def footprint(self) -> dict:

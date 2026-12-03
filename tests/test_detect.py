@@ -231,6 +231,33 @@ def test_a_drifting_load_is_closed_by_a_fall_a_fifth_under_its_rise():
     assert len(st._pair(T0 + 1800.0, 300.0, None, 600.0)) == 1 and st.open_edges == []
 
 
+def test_another_loads_held_drop_does_not_step_a_long_run_down():
+    """INS-40 (B), 2026-12-02: Susilna's 287 W base runs all night; two other
+    loads' falls (138 and 129 W, groups no start of the base's ever came
+    with) are held unmatched. Counted as the base stepping down, they left it
+    20 W to stop with, and an 11 W fall ended it (Home 10-08 23:08). A held
+    drop is the run's level change only where its group came above chance
+    while the run's group ran (partner evidence)."""
+    det, st = _scoring_phase((0.0, 287.0, 1))
+    st.held_drops = [(T0 + 600.0, 138.0, 5), (T0 + 700.0, 129.0, 6)]
+    st.level, st.stop_cluster = 300.0 + 287.0 - 267.0, 9
+    score, pick = st._score_held(st.open_edges[0], 11.0, T0 + 3600.0, 309.0)
+    assert pick is None and score < 0.25, (score, pick)
+
+
+def test_a_held_drop_with_partner_evidence_is_still_the_runs_level_change():
+    """The converse: Kozolec's pond EVSE lowered its charge 3,533 -> 2,883 W
+    mid-run (a -802 W drop matching nothing) and stopped -2,604 W. Where the
+    drop's group comes with the charger's runs, the stop is scored against
+    what it draws after the drop (2026-10-29)."""
+    det, st = _scoring_phase((0.0, 3568.0, 1))
+    st.held_drops = [(T0 + 3600.0, 802.0, 5)]
+    st.level, st.stop_cluster = 300.0 + 3568.0 - 802.0, 9
+    _evidence(det, 1, 5, 3600.0)
+    score, pick = st._score_held(st.open_edges[0], 2604.0, T0 + 12000.0, 300.0)
+    assert pick == [(T0 + 3600.0, 802.0, 5)] and score > 0.0, (score, pick)
+
+
 def test_a_step_down_beside_another_run_is_a_level_not_a_stop():
     """The owner's sequence (2026-10-29): 0, 2000, 2700, 1100, 400, 0. The
     -1600 is a step down of the 2 kW run (the phase still carries its 400 W
@@ -290,9 +317,11 @@ def test_a_fall_is_scored_against_what_the_run_draws_after_its_held_drops():
     """Kozolec 4 Oct: the EVSE rose 3,568 W, lowered its charge mid-run (-802 W,
     matching nothing, held) and stopped -2,604 W. Scored against its rise less
     the held drop, it closes in two levels, not booked at 2,604 W for 3.4 h
-    (the owner, 2026-10-29)."""
+    (the owner, 2026-10-29). Since INS-40 (B) only a drop whose group comes
+    with the run's group (partner evidence) is its level change."""
     det, st = _scoring_phase((0.0, 3568.0, 1))
-    st.held_drops = [(T0 + 10000.0, 802.0, None)]
+    st.held_drops = [(T0 + 10000.0, 802.0, 5)]
+    _evidence(det, 1, 5, 10000.0)
     st.stop_cluster = 9
     (run,) = st._pair(T0 + 12300.0, 2604.0, None, 300.0)
     assert [round(w) for _, w in run.levels[""]] == [3568, 2766], run.levels
@@ -1004,6 +1033,23 @@ def test_a_rise_still_in_its_event_window_waits_across_a_restart():
     det.process({"a": [r for r in a if r[0] >= cut], "c": [r for r in c if r[0] >= cut]}, now_ts=T0 + 1000.0)
     legs = [st.open_edges[0].cluster for st in (det.phases["a"], det.phases["c"])]
     assert legs[0] == legs[1] and det.cluster(legs[0]).phase == "ac", [(c.id, c.phase) for c in det.edges]
+
+
+def test_a_waiting_steps_pv_move_survives_a_restart():
+    """INS-40, 2026-12-03: the inverters' move across a step (_pv_at, the
+    trust in its angle) is read when its event forms - after a restart, if one
+    came between. Lost, Home's 26 W rise 6 s before a restart (10-05 12:52)
+    was filed in another group, and 19,428 sessions after it moved. Kept for
+    the steps still waiting, and only for them."""
+    det = D.Detector()
+    st = det.phases["a"]
+    st.name = "a"
+    o = D._Open(T0, 40.0, None, [(T0, 40.0)])
+    st.open_edges.append(o)
+    det.note_rise(st, o)
+    det._pv_at = {("a", T0): 120.0, ("b", T0 - 600.0): 80.0}
+    det = D.Detector.from_dict(json.loads(json.dumps(det.to_dict())))
+    assert det._pv_at == {("a", T0): 120.0}, det._pv_at
 
 
 def _plug_day(busy: bool, fan: float = 0.0, watts: float = 300.0, blip: float = 0.0, leg: float = 0.0):
@@ -2097,10 +2143,11 @@ def test_stored_state_carries_only_the_precision_it_has():
     assert abs(back.power["a"] - 2000.1) < 0.05 and abs((back.pf or 0) - 0.9543) < 1e-4
 
 
-def test_a_name_can_be_moved_to_the_load_that_replaced_it():
-    """The hint on its own changes nothing. Moving the name leaves the old
-    fingerprint its history and its energy - a kiln that drew 5.9 kW really
-    did draw it - but stops it answering to a name nothing matches."""
+def test_adopting_keeps_the_name_on_both_signatures_and_counts_each_once():
+    """The hint on its own changes nothing. Adopting puts the name on the load
+    that replaced it and KEEPS it on the old one (the owner, 2026-10-20; INS-22):
+    one name, two signatures, a family - so each one's energy counts once under
+    the name and nothing is carried over."""
     day = 86400.0
     det = D.Detector()
     old = _pair(1, 3000.0, 40.0, 200, pf=0.95, name="Kiln")
@@ -2113,13 +2160,13 @@ def test_a_name_can_be_moved_to_the_load_that_replaced_it():
     assert det.predecessor_of(1) is None
 
     assert det.adopt(2) == "Kiln"
-    assert new.name == "Kiln" and old.name is None
+    assert new.name == "Kiln" and old.name == "Kiln"
     assert old.successor_id is None
-    # the meter must not step backwards when a name moves - Home Assistant
-    # reads a drop as a reset - so the appliance's whole history comes along
+    # the meter never steps backwards (Home Assistant reads a drop as a reset):
+    # both still count under the name, each once
     assert det.energy_by_name() == {"Kiln": 1250.0}
-    assert new.carried_wh == 1000.0
-    # ...but the charts still describe THIS behaviour, not an average of two
+    assert new.carried_wh == 0.0 and old.carried_wh == 0.0
+    # ...and each one's charts describe its own behaviour
     assert new.hour_wh == [250.0] + [0.0] * 23
     assert old.hour_wh == [1000.0] + [0.0] * 23
     assert old.count == 200, "history is kept, only the name moves"
@@ -6656,6 +6703,33 @@ def test_a_run_across_midnight_is_repaired():
     assert det._day_log == []
 
 
+def test_the_days_repair_keeps_each_signatures_run_windows_for_three_days():
+    """INS-22: the daily repair keeps each signature's run windows of the finished day (Detector.day_windows),
+    the last DAY_WINDOWS_DAYS days only - the join rule's overlap test (autoname.join_target) reads them. Stored."""
+    fleet = D.Fleet()
+    det = fleet.main
+    det.pairs = [_pair(1, 70.0, 480.0, count=40, signature=7), _pair(2, 72.0, 1200.0, count=40, signature=8)]
+    old = D._cap_day, D._recover_day
+    D._cap_day = D._recover_day = lambda *x: None
+    try:
+        for day in range(4):
+            a = T0 + day * D.REPAIR_DAY_S
+            det._day_log = [D.Run(phases="a", start=a + 600.0, end=a + 1080.0, levels={}, pair_id=1),
+                            D.Run(phases="a", start=a + 3600.0, end=a + 4800.0, levels={}, pair_id=2),
+                            D.Run(phases="a", start=a + 7200.0, end=a + 7680.0, levels={}, pair_id=1)]
+            fleet._repair(a, a + D.REPAIR_DAY_S)
+            if day == 1:
+                assert det.day_windows == {7: [(T0 + 600.0, T0 + 1080.0), (T0 + 7200.0, T0 + 7680.0),
+                                               (a + 600.0, a + 1080.0), (a + 7200.0, a + 7680.0)],
+                                           8: [(T0 + 3600.0, T0 + 4800.0), (a + 3600.0, a + 4800.0)]}, det.day_windows
+    finally:
+        D._cap_day, D._recover_day = old
+    assert sorted({int((s - T0) // D.REPAIR_DAY_S) for w in det.day_windows.values() for s, _ in w}) == [1, 2, 3]
+    assert len(det.day_windows[7]) == 6 and len(det.day_windows[8]) == 3
+    assert D.Detector.from_dict(det.to_dict()).day_windows == det.day_windows
+    assert D.Detector.from_dict({"phases": {}}).day_windows == {}          # an old library loads with none
+
+
 def _repair_history():
     """Three days of a pulser, and each day at 10:00 a 1 kW start that nothing
     steps down: it fades to 600 W over two hours and holds there until 20:00,
@@ -7166,6 +7240,58 @@ def test_a_sub_meters_zero_reading_is_its_device_off_and_counts_toward_its_base_
     f.process({"a": [(day0 + 30.0, 300.0), (day0 + 90.0, 300.0)]},
               {"Plug": {"a": [(day0 + 60.0, 0.0), (day0 + 120.0, 0.0)]}}, now_ts=day0 + 600.0)
     assert f.subs["Plug"].zero_is_off is True and f.main.zero_is_off is False
+
+
+def _dropout(zero_is_off):
+    """Three phases, a 280 W base load running on A for an hour and a half,
+    then the meter silent 70 s and back with exactly 0 W on all three for one
+    reading, its real readings 3.5 s later (Home's SolarEdge M1 twice a day:
+    `m1_ac_power_a,-0.0,2026-10-06T18:42:50`). Returns the runs closed and the
+    A run's rise time."""
+    rnd = random.Random(1)
+    det = D.Detector()
+    det.zero_is_off = zero_is_off
+    rows = {p: [] for p in "abc"}
+    for p in "abc":
+        det.phases[p].floor_zero = True
+    t = T0
+
+    def feed(until, w):
+        nonlocal t
+        while t < until:
+            for k, p in enumerate("abc"):
+                rows[p].append((t + 0.01 * k, w[k] + rnd.uniform(-3, 3)))
+            t += rnd.choice((1.0, 2.0, 3.0))
+    feed(T0 + 1800, (200.0, 150.0, 300.0))         # the house idle
+    rise = t
+    feed(T0 + 7200, (480.0, 150.0, 300.0))         # the base load on A
+    t += 70.0                                       # the meter silent
+    for k, p in enumerate("abc"):
+        rows[p].append((t + 0.01 * k, 0.0))         # back with exactly 0 W
+    t += 3.5
+    feed(t + 1800, (480.0, 150.0, 300.0))
+    closed = det.process(rows, now_ts=t)
+    return det, closed + det.held, rise
+
+
+def test_a_single_zero_reading_on_a_house_phase_does_not_close_its_runs():
+    """INS-40, 2026-12-02: at Home the M1 meter goes silent ~70 s about twice
+    a day and reports exactly 0 W on all three phases for one reading. The
+    phases corroborated each other's fall, so the 0 closed every open run on
+    every phase and the same load started again 3.5 s later - Susilna's
+    20-hour base cut in two. A house reading of exactly 0 is the meter, not
+    the house (as _note_minimum reads it): skipped, the value before it held."""
+    det, closed, rise = _dropout(False)
+    assert not closed, [(r.phases, r.start - rise, r.end - rise) for r in closed]
+    opened = det.phases["a"].open_edges
+    assert len(opened) == 1 and opened[0].since == rise, [(o.since - rise, o.watts) for o in opened]
+
+
+def test_a_zero_reading_on_a_sub_meter_is_still_its_device_off():
+    """The converse: on a sub-meter (zero_is_off) 0 W is its device off, and
+    the 0 still ends the run."""
+    det, closed, rise = _dropout(True)
+    assert [(r.phases, r.start) for r in closed] == [("a", rise)], [(r.phases, r.start - rise, r.end - rise) for r in closed]
 
 
 def test_a_silent_plugs_held_zero_counts_in_every_hour_it_covered():

@@ -9,8 +9,9 @@ Assistant's `homeassistant/components/energy/data.py`: it takes
 stat_rate?, included_in_stat?}`, and does not validate - so the whole list is
 read back, changed in the pure planner and written once).
 
-Run once an hour from `DetectionRunner._check_named`, never while history is
-being re-read. Two options, both on when absent (`CONF_AUTONAME`,
+Asked once an hour from `DetectionRunner._check_named`, never while history is
+being re-read; names and joins a fragment to a named fridge (INS-22) only once
+the fleet has repaired another day. Two options, both on when absent (`CONF_AUTONAME`,
 `CONF_AUTONAME_DASHBOARD`). The dashboard option covers EVERY named load, the owner's
 names too, and does not depend on auto-naming (2026-10-25).
 """
@@ -53,6 +54,9 @@ class AutoNamer:
         self.tombs: List[A.Tombstone] = []
         self.added: List[str] = []                    # statistics we put on the dashboard
         self.declined: List[str] = []                 # ...that the owner took out again
+        self.repaired_to: Optional[float] = None      # the fleet's last repaired day this check has seen (INS-22)
+        self.join_cands: Dict[str, A.Candidate] = {}  # pieces on their way to joining a named fridge, kind "join:<name>"
+        self.joins: Dict[str, dict] = {}              # pieces WE joined: key -> {ref, name, descriptor, since}
 
     # ------------------------------------------------------------ options
     @property
@@ -72,18 +76,23 @@ class AutoNamer:
         self.tombs = [A.Tombstone.from_dict(t) for t in raw.get("tombs") or []]
         self.added = list(raw.get("added") or [])
         self.declined = list(raw.get("declined") or [])
+        self.repaired_to = raw.get("repaired_to")
+        self.join_cands = {k: A.Candidate.from_dict(v) for k, v in (raw.get("join_cands") or {}).items()}
+        self.joins = {k: dict(j) for k, j in (raw.get("joins") or {}).items()}
 
     async def _save(self) -> None:
         await self._store.async_save({
             "cands": {k: c.to_dict() for k, c in self.cands.items()}, "marks": self.marks,
-            "tombs": [t.to_dict() for t in self.tombs], "added": self.added, "declined": self.declined})
+            "tombs": [t.to_dict() for t in self.tombs], "added": self.added, "declined": self.declined,
+            "repaired_to": self.repaired_to, "join_cands": {k: c.to_dict() for k, c in self.join_cands.items()},
+            "joins": self.joins})
 
     def reset(self, forget_names: bool) -> None:
         """A detection reset: pair ids mean nothing any more, so the
         candidates go. Our names are carried like any other (orphan names) unless
         ``forget_names``, which drops them and their marks too; tombstones stay
         (they describe loads, not ids)."""
-        self.cands = {}
+        self.cands, self.join_cands, self.joins = {}, {}, {}
         if forget_names:
             self.marks = {}
 
@@ -101,16 +110,22 @@ class AutoNamer:
                 out[kind] = text
         return out
 
-    # ------------------------------------------------------------ the hourly check
+    # ------------------------------------------------------------ the daily check
     async def async_check(self) -> None:
+        """Asked every hour; names (and joins) only once the fleet has repaired another day since the last time
+        (the owner, 2026-10-20: the check runs over the daily repair, a day counting once - the repaired day's
+        date, so a restart or a catch-up of several days never counts a day twice). The dashboard every time."""
         r = self._runner
         if not r.enabled or r.refiling or not r.caught_up:
             return
         changed = False
-        if self.enabled:
-            changed = await self._name()
-        elif self.marks or self.cands:
-            self.cands = {}
+        repaired = r.fleet._repaired_to
+        if repaired is not None and repaired != self.repaired_to:
+            if self.enabled:
+                await self._name(dt_util.as_local(dt_util.utc_from_timestamp(repaired - 1)).date().isoformat())
+            else:
+                self.cands, self.join_cands = {}, {}
+            self.repaired_to, changed = repaired, True
         changed |= await self._dashboard()
         if changed:
             await self._save()
@@ -130,7 +145,7 @@ class AutoNamer:
         r = self._runner
         return [(pair.name, (meter, pair.id), pair) for meter, det in r.fleet.detectors() for pair in det.pairs if pair.name]
 
-    async def _name(self) -> bool:
+    async def _name(self, today: str) -> bool:
         r = self._runner
         changed = False
         # 1. what the owner did to our names since the last check
@@ -155,7 +170,6 @@ class AutoNamer:
             if name in self.marks:
                 facts[A.key_of(ref)] = A.facts_of(ref, pair)
                 mine[A.key_of(ref)] = (ref, pair)
-        today = dt_util.now().date().isoformat()
         self.cands = A.tick(self.cands, facts, today)
         # 3. a name whose load has not cleared for a week is taken back (never on one bad day)
         for key, (ref, pair) in list(mine.items()):
@@ -185,8 +199,66 @@ class AutoNamer:
                                          "since": dt_util.utcnow().isoformat()})
             _LOGGER.info("Auto-named %s (%s) as %s", key, kind, name)
             changed = True
-        if todo:
+        # 5. pieces of a named fridge take its name (INS-22)
+        joined = await self._join([row for group in rows.values() for row in group], today)
+        if todo or joined:
             r.async_update_listeners()          # the sensors of the new name appear
+        return changed or joined
+
+    def _noise(self, ref: Tuple[str, int], pair) -> Optional[float]:
+        det = self._runner.fleet._det(ref[0])
+        return max((det.phases[p].noise for p in pair.phases if p in det.phases), default=None) if det else None
+
+    async def _join(self, rows: List[Tuple[Tuple[str, int], object]], today: str) -> bool:
+        """INS-22: an unnamed piece (``rows``: what is offered for naming) that can only be part of a named fridge
+        or freezer (``A.join_target``: one fridge-worded name or our fridge, over the windows of the last repaired
+        days) takes that name once it has done so on DAYS_TO_NAME days - the same hysteresis and rename as a new
+        name. A join is ours like an auto-name: one the owner took off again (the piece no longer wears the name)
+        becomes a tombstone, so it is never joined again."""
+        r = self._runner
+        changed = False
+        for key, j in list(self.joins.items()):
+            pair = r.fleet.pair(tuple(j["ref"]))
+            if pair is None or pair.name != j["name"]:
+                self.joins.pop(key)
+                changed = True
+                if pair is not None:            # gone (merged, pruned) is not the owner's hand
+                    _LOGGER.info("Join of %s into %s taken back by the owner", key, j["name"])
+                    self.tombs.append(A.Tombstone(A.FRIDGE_KIND, dict(j.get("descriptor") or {}), j["name"]))
+        ours = {tuple(j["ref"]) for j in self.joins.values()}
+        named: List[Tuple[str, A.Facts]] = []
+        windows: Dict[str, List[Tuple[float, float]]] = {}
+        sigs: Dict[str, set] = {}
+        for name, ref, pair in self._owner_names():
+            if ref in ours or not (_is_fridge_name(name) or (self.marks.get(name) or {}).get("kind") == A.FRIDGE_KIND):
+                continue
+            named.append((name, A.facts_of(ref, pair, self._noise(ref, pair))))
+            if (ref[0], pair.signature) not in sigs.setdefault(name, set()):
+                sigs[name].add((ref[0], pair.signature))
+                windows.setdefault(name, []).extend(r.fleet._det(ref[0]).day_windows.get(pair.signature, ()))
+        pieces: Dict[str, A.Facts] = {}
+        for ref, pair in rows:
+            if pair.name or not named:
+                continue
+            key = A.key_of(ref)
+            pieces[key] = A.facts_of(ref, pair, self._noise(ref, pair))
+            windows[key] = list(r.fleet._det(ref[0]).day_windows.get(pair.signature, ()))
+        targets = {k: A.join_target(f, named, windows, self.tombs) for k, f in pieces.items()}
+        self.join_cands = A.tick(self.join_cands, pieces, today,
+                                 lambda f: f"join:{t}" if (t := targets.get(A.key_of(f.ref))) else None)
+        for key, c in sorted(self.join_cands.items()):
+            name = targets.get(key)
+            if not A.ready(c) or name is None or c.kind != f"join:{name}":
+                continue
+            f = pieces[key]
+            pair = r.fleet.pair(f.ref)
+            if pair is None or pair.name or not await r.async_rename(f.ref, name):
+                continue                        # another piece of its signature took the name a moment ago
+            self.joins[key] = {"ref": list(f.ref), "name": name, "descriptor": A.descriptor(f),
+                               "since": dt_util.utcnow().isoformat()}
+            self.join_cands.pop(key)
+            _LOGGER.info("Joined %s (%.0f W) into %s", key, f.watts, name)
+            changed = True
         return changed
 
     async def _devices(self) -> list:
