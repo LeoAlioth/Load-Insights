@@ -145,6 +145,21 @@ is how a signature-level change (INS-36's joins) shows on the card. Each load
 prints `pairs90p/sigs90s/groups90g`: how many pairs / signatures / groups hold
 90 % of its credited energy (2026-12-02).
 
+**Evicted pairs own nothing** (the default since 2026-12-03, `GONE=unowned`): an
+evicted pair (`gone N`, dropped by `Detector._prune` - its runs were detected,
+its energy written, but production can never name it) owns no load; its energy
+stays in the detected total. `GONE=owner`, the card before that day, lets such
+a pair own its load, and so counts
+energy no name can reach as right: at Home 55-68 % of the detected kWh sits in
+pairs `_prune` later evicts (Home hidden 290 of 425 kWh, nearly all one-run
+pairs pushed out by `YOUNG_CAP`), Polnilnica hidden 35.4 kWh "right" of which
+34.9 in evicted pairs; Kozolec evicts nothing (its libraries stay under
+`MAX_PAIRS`). Every Home and third-site card before 2026-12-03 overstates
+capture by that much - same code (c85fde7), BY=signature, devices capture %
+owner -> unowned: Home hidden 39.1 -> 10.3, circuits 41.8 -> 10.5, fed 66.0 ->
+31.3; third hidden 96.9 -> 21.8, fed 97.3 -> 82.4; Kozolec identical. Compare
+an old scorecard only with one re-run under `GONE=owner`.
+
 Measured energy is the meter's above its idle floor (the level it holds a
 tenth of the time, by time; the floor's kWh is printed beside it). Attributed:
 every session in a signature the load owns - holds >= 50 % of its energy, the

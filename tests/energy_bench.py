@@ -468,11 +468,20 @@ def _truth(rows: list) -> tuple:
     return sum(max(0.0, w - floor) * d for w, d in held) / 3600.0, floor, floor * span / 3600.0
 
 
+GONE_UNOWNED = True    # an evicted pair ("gone N") owns no load - production can never name it; GONE=owner: the old card
+
+
+def _gone(sid) -> bool:
+    return isinstance(sid, str) and "gone " in sid
+
+
 def _own(per_pair: dict, names) -> dict:
     """pair -> the load among ``names`` holding the most of its energy,
-    where that is at least half of it."""
+    where that is at least half of it (never an evicted pair under GONE=unowned)."""
     out = {}
     for sid, row in per_pair.items():
+        if GONE_UNOWNED and _gone(sid):
+            continue
         best = max((n for n in names if n in row), key=row.get, default=None)
         if best is not None and row[best] >= 0.5 * row["total"]:
             out[sid] = best
@@ -700,9 +709,18 @@ def energy(site: str, folder: str, dials: list) -> dict:
     by = next((d[3:] for d in dials if d.startswith("BY=")), "pair")
     if by not in ("pair", "signature"):
         raise SystemExit(f"BY={by}: pair or signature")
-    tag = (B._apply([d for d in dials if not d.startswith(("PLANT=", "QGATE=", "OUT=", "WORTH=", "NOOP=", "BY="))])
+    # GONE=unowned, the default since 2026-12-03: an evicted pair's runs stay detected energy but own no load.
+    # GONE=owner (the old card) lets a "gone N" pair own its load - up to 68 % of Home's detected kWh,
+    # Polnilnica hidden 35.4 kWh "right" of which 34.9 in pairs production evicted and can never name
+    global GONE_UNOWNED
+    gone = next((d[5:] for d in dials if d.startswith("GONE=")), "unowned")
+    if gone not in ("owner", "unowned"):
+        raise SystemExit(f"GONE={gone}: owner or unowned")
+    GONE_UNOWNED = gone == "unowned"
+    tag = (B._apply([d for d in dials if not d.startswith(("PLANT=", "QGATE=", "OUT=", "WORTH=", "NOOP=", "BY=",
+                                                           "GONE="))])
            + (f" QGATE={gate:g}" if gate else "") + (" WORTH=1" if worth else "") + (f" NOOP={noop}" if noop else "")
-           + (" BY=signature" if by == "signature" else ""))
+           + (" BY=signature" if by == "signature" else "") + ("" if GONE_UNOWNED else " GONE=owner"))
     log, undo = _instrument()
     try:
         fleet, filed, _ = B._run(folder, site, _noop(noop, planted(plants)) if noop else planted(plants))
@@ -1388,6 +1406,17 @@ def check() -> None:
     assert tab["loads"]["Pump"]["capture"] == 0.0 and tab["loads"]["Pump"]["impurity"] is None
     assert round(tab["capture"], 2) == 0.75 and round(tab["impurity"], 3) == 0.053   # 9 of 12; 0.5 of 9.5
     assert _own(per_pair, ["Pump"]) == {}          # a truth set without the boiler: still nobody's
+    # GONE=unowned (the default): an evicted pair owns nothing, its energy stays detected (2026-12-03)
+    global GONE_UNOWNED
+    ev = {"gone 7": {"total": 100.0, "n": 1, "Boiler": 100.0}, "M#gone 3": {"total": 50.0, "n": 1, "Boiler": 50.0}}
+    keep = GONE_UNOWNED
+    try:
+        GONE_UNOWNED = True
+        assert _own(ev, ["Boiler"]) == {} and _own(per_pair, ["Boiler"]) == {1: "Boiler"}
+        GONE_UNOWNED = False                       # GONE=owner, the old card
+        assert set(_own(ev, ["Boiler"])) == {"gone 7", "M#gone 3"}
+    finally:
+        GONE_UNOWNED = keep
     # share-credited: each pair by the load's share of it - 9000^2/9500 + 400^2/1000 right of 9400
     assert round(b["capture_share"], 4) == 0.8686 and round(b["impurity_share"], 4) == 0.0759
     p = tab["loads"]["Pump"]                      # nobody's pair #2 still credits it its 45 %
