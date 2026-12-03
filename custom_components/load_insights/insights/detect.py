@@ -1150,14 +1150,10 @@ MAX_PAIRS = 200
 ESTABLISHED_EVIDENCE = 0.5
 ESTABLISHED_HORIZON_S = 400 * 86400.0
 YOUNG_COUNT = 3
-# At most this many young pairs keep PRUNE_GRACE_S's protection, the most recently seen; the rest are fair game
-# like any other (2026-11-09, the owner). Live Home kept ~900 young pairs under the 6 h grace (one-off midday runs,
-# ~1.9 founded a minute) and every filing walks them. Policy, benched on Home/Kozolec/third 10 days: caps 200 / 100
-# / 50 / 20 / 10 all raise Home's right kWh and cut its wrong kWh (100: hidden partition +3.25 / -3.48 kWh, fed
-# partition +1.99 / -1.46), Kozolec and the third site unchanged (<= 0.6 kWh); the kiln check identical at 100 and
-# 20 (244 full-size, top pair x134). 100 keeps a new pair ~36 minutes at Home's founding rate, enough for a load
-# that repeats within the hour; one that runs once a day is not benchable here (no metered one).
-YOUNG_CAP = 100
+# Every young pair keeps PRUNE_GRACE_S's protection. A cap on how many (YOUNG_CAP 100, the most recently seen,
+# 2026-11-09) was removed 2026-12-03: benched on the card that scores evicted pairs as no one's it cost Home
+# circuits 4.3 kWh right and 6.6 kWh wrong (devices), while keeping a new pair only ~36 minutes at Home's founding
+# rate; without it the midday library peaks ~2x (Home hidden 463 -> 884 pairs, back to ~517 by the end) for ~2 % CPU.
 # A NAMED pair is never evicted, so when its load CHANGES - a kiln put on
 # a different programme, an element replaced - the name stays attached to a
 # fingerprint nothing matches any more while the successor sits unnamed. The
@@ -7732,11 +7728,6 @@ class Detector:
         # another, which is the lockout again wearing a different hat. What
         # bounds it in practice is reality (a house has so many loads), the
         # thirty-day horizon, and the grace period on the young.
-        if YOUNG_CAP and len(tiers[2]) > YOUNG_CAP:
-            young = sorted(tiers[2], key=lambda x: x.last_seen)
-            gone = {id(x) for x in young[:-YOUNG_CAP]}
-            tiers[3] += young[:-YOUNG_CAP]
-            tiers[2] = [x for x in tiers[2] if id(x) not in gone]     # library order kept, as without the cap
         keep = tiers[0] + tiers[1] + tiers[2]
         room = MAX_PAIRS - len(keep)
         tiers[3].sort(key=lambda x: (x.evidence, x.count, x.last_seen))

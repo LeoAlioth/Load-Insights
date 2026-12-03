@@ -152,7 +152,7 @@ stays in the detected total. `GONE=owner`, the card before that day, lets such
 a pair own its load, and so counts
 energy no name can reach as right: at Home 55-68 % of the detected kWh sits in
 pairs `_prune` later evicts (Home hidden 290 of 425 kWh, nearly all one-run
-pairs pushed out by `YOUNG_CAP`), Polnilnica hidden 35.4 kWh "right" of which
+pairs pushed out by `YOUNG_CAP`, removed the same day), Polnilnica hidden 35.4 kWh "right" of which
 34.9 in evicted pairs; Kozolec evicts nothing (its libraries stay under
 `MAX_PAIRS`). Every Home and third-site card before 2026-12-03 overstates
 capture by that much - same code (c85fde7), BY=signature, devices capture %
