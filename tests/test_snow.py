@@ -208,6 +208,21 @@ def test_partial_output_under_modelled_cover_follows_the_measurement():
     assert c.cover_reset == "covered" and abs(c.hourly_kwh[H[13]] - 1.0) < 1e-9, (c.cover_reset, c.hourly_kwh[H[13]])
 
 
+def test_inactive_panels_wait_for_output_before_clearing():
+    # Home 3 Dec: 0 W at noon under snow, sun strong enough to slide - the slide is a guess, the
+    # panels say nothing has opened yet; only output (or bare ground, or the next check) moves it
+    raw = flat(2.0)
+    w = weather(48, depth=0.05, temp=2.0, poa=700.0)
+    inactive = S.correct([S.Array(30, 180, raw)], w, {H[i]: 0.0 for i in (9, 10, 11)}, set(), NOW)
+    assert inactive.cover_reset == "covered", inactive.cover_reset
+    assert all(inactive.hourly_kwh[H[i]] == 0.0 for i in range(12, 48)), [inactive.hourly_kwh[H[i]] for i in (13, 16, 30)]
+    gap = S.correct([S.Array(30, 180, raw)], w, {H[i]: 0.2 for i in (9, 10, 11)}, set(), NOW)
+    assert gap.hourly_kwh[H[16]] > 1.0, gap.hourly_kwh[H[16]]     # a gap is open: it clears as before
+    thaw = S.correct([S.Array(30, 180, raw)], weather(48, depth=[0.05] * 20 + [0.0] * 28, temp=2.0, poa=700.0),
+                     {H[i]: 0.0 for i in (9, 10, 11)}, set(), NOW)
+    assert thaw.hourly_kwh[H[21]] == 2.0, thaw.hourly_kwh[H[21]]  # bare ground still clears
+
+
 def test_yesterdays_covered_panels_carry_into_the_night():
     # ice the model cannot see: yesterday afternoon made 5 %, the plan at midnight must know
     raw = flat(2.0, 72)

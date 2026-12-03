@@ -64,8 +64,11 @@ def parse_open_meteo(payload: dict, tz) -> Weather:
 
 
 def cover_series(weather: Weather, tilt_deg: float, hours: Sequence[float],
-                 start_cover: float = 0.0) -> Dict[float, float]:
-    """Cover 0..1 per hour, walked in order from ``start_cover``."""
+                 start_cover: float = 0.0, hold: bool = False) -> Dict[float, float]:
+    """Cover 0..1 per hour, walked in order from ``start_cover``.
+
+    ``hold``: the panels measured inactive under snow, so no slide while fully covered; only bare ground
+    clears them (the next measured check sees any output first)."""
     slide = SLIDING_COEFFICIENT * math.sin(math.radians(tilt_deg))
     cover = start_cover
     out: Dict[float, float] = {}
@@ -78,6 +81,8 @@ def cover_series(weather: Weather, tilt_deg: float, hours: Sequence[float],
             cover = 1.0
         elif depth is not None and depth < DEPTH_THRESHOLD_M:
             cover = 0.0
+        elif hold and cover >= 1:
+            pass
         elif temp is not None and poa is not None and temp > poa / SLIDE_M:
             cover = _clear_step(cover, slide, poa)
         out[h] = cover
@@ -92,6 +97,7 @@ FACTOR_MAX = 1.3
 RESET_LOW = 0.3
 RESET_HIGH = 0.8
 CLEAR_COVER = 0.2
+INACTIVE_RATIO = 0.02  # below this the panels made nothing: covered, held until they do
 SNOW_LOOKBACK_H = 72
 COVER_LOOKBACK_H = 24  # cover outlasts the night: the last daylight hours, even yesterday's
 
@@ -185,9 +191,11 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
             # the model says covered and the panels say how much: trust the panels
             reset, start = "covered", 1 - ratio
         if start is not None:
+            hold = reset == "covered" and ratio < INACTIVE_RATIO
+            start = 1.0 if hold else start
             ahead = [h for h in hours if h > now_key]
             covers = [{**{h: c[h] for h in hours if h < now_key}, now_key: start,
-                       **cover_series(weather, a.tilt_deg, ahead, start)} for a, c in zip(arrays, covers)]
+                       **cover_series(weather, a.tilt_deg, ahead, start, hold)} for a, c in zip(arrays, covers)]
             factor = ratio / (1 - start) if start < 1 else 1.0
         else:
             f, _ = measured_ratio(measured_kwh, {h: v * scale for h, v in mod.items()}, throttled, now_key)
