@@ -330,11 +330,13 @@ def meter_devices(hass: HomeAssistant, device_id: str) -> List[str]:
             entry_ids = meter.config_entries
         ids += dict.fromkeys(d.id for entry_id in entry_ids
                              for d in dr.async_entries_for_config_entry(devices, entry_id)
-                             # 2026.12's sub-devices point with parent_device_id and carry no via_device_id:
-                             # Home's Shelly Pro 3EM phases, after which Hisa and Mansarda were read as one
-                             # channel and their names never came back (2026-12-02)
-                             if device_id in (getattr(d, "parent_device_id", None),
-                                              getattr(d, "via_device_id", None)))
+                             if getattr(d, "via_device_id", None) == device_id)
+        # child devices (Core 2026.9+, parent_device_id, no via_device_id) are not among a config entry's
+        # devices: Home's Shelly Pro 3EM phases became children with 2026.12, Hisa and Mansarda were read as
+        # one channel and their names never came back (2026-12-02)
+        children = getattr(dr, "async_entries_for_parent_device", None)
+        if children is not None:
+            ids += [d.id for d in children(devices, device_id) if d.id not in ids]
     except Exception:                        # a registry we cannot read is not fatal
         pass
     return ids

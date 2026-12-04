@@ -16,11 +16,16 @@ import custom_components.load_insights.detection as D  # noqa: E402
 
 
 def _registry(devices):
+    """As 2026.9+'s registry: a config entry lists its regular devices only; child devices (parent_device_id)
+    come from async_entries_for_parent_device."""
     by_id = {d.id: d for d in devices}
     reg = SimpleNamespace(async_get=by_id.get)
     D.dr = SimpleNamespace(
         async_get=lambda hass: reg,
-        async_entries_for_config_entry=lambda r, entry_id: [d for d in devices if d.config_entry_id == entry_id])
+        async_entries_for_config_entry=lambda r, entry_id: [d for d in devices if d.config_entry_id == entry_id
+                                                            and not getattr(d, "parent_device_id", None)],
+        async_entries_for_parent_device=lambda r, parent: [d for d in devices
+                                                           if getattr(d, "parent_device_id", None) == parent])
 
 
 class _Device:                       # config_entry_id on the class, as 2026.12's DeviceEntry has it
