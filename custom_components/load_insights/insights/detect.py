@@ -2469,7 +2469,10 @@ class PhaseState:
                                                     if prof[(h + k * s) % 24] is not None)
                   for h, v in enumerate(prof)]
         half = BASE_LOAD_SMOOTH_H // 2
-        return [sum(filled[(h + k) % 24] for k in range(-half, half + 1)) / (2 * half + 1) for h in range(24)]
+        # never above the hour's own minimum (the owner, 2026-12-04): the mean lifted a low hour by its high
+        # neighbours - Hisa read 309 W against a 159 W draw, the floor heating ~380 W the hours either side
+        return [min(filled[h], sum(filled[(h + k) % 24] for k in range(-half, half + 1)) / (2 * half + 1))
+                for h in range(24)]
 
     def process(self, ts: float, w: float, q: Optional[float] = None,
                 pv: Optional[float] = None, held: bool = False) -> List[Run]:

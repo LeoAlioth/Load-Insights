@@ -7233,6 +7233,20 @@ def test_the_base_load_is_the_hour_of_days_minimum_not_the_idle_floor():
     assert abs(st.base_load_at(day0 + 15 * 86400.0 + 3600.0 * 2.5) - 150.0) < 1e-6
 
 
+def test_the_smoothing_never_lifts_an_hour_above_its_own_minimum():
+    """INS-37, 2026-12-04: the 3 h mean lifted a low hour by its high neighbours - Hisa read
+    309 W against a 159 W draw, the floor heating at ~380 W the hours either side. The
+    owner: the lower of the averaged and the hour's own minimum."""
+    st = D.PhaseState()
+    st.baseline, st.noise, st.level = 380.0, 5.0, 380.0
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+    for k in range(24 * 6):                             # 380 W all day, 159 W through 23:00-24:00
+        st.process(day0 + k * 600.0, 159.0 if k // 6 == 23 else 380.0)
+    st.process(day0 + 86400.0, 380.0)
+    assert st.base_load_at(day0 + 3600.0 * 23.5) <= 159.0 + 1e-6
+    assert abs(st.base_load_at(day0 + 3600.0 * 12.5) - 380.0) < 1e-6   # a flat stretch is untouched
+
+
 def test_a_sub_meters_zero_reading_is_its_device_off_and_counts_toward_its_base_load():
     """INS-37, 2026-11-30: a plug reads exactly 0 W while its device is off. Left out as an
     outage, its hour-of-day minimum was the device running - the Bee Room Heater's base load

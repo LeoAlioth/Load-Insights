@@ -700,7 +700,7 @@ class DetectedLoadsSensor(_DetectionBase):
             "named_loads": {n: [ref_label(r) for r in refs] for n, refs in self._runner.names_now().items()},
             # names whose pair a reset took, still looking for the load
             # that wore them - visible so they are not silently in limbo
-            "awaiting_name": [o.get("name") for o in self._runner.detector.orphan_names],
+            "names_waiting_for_load": [o.get("name") for o in self._runner.detector.orphan_names],
             # names detection gave by itself (insights/autoname.py), told from the owner's
             "auto_named": {n: m.get("kind") for n, m in sorted(self._runner.autonamer.marks.items())},
             "looks_like_one_device": levels,
