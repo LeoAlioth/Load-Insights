@@ -1830,6 +1830,22 @@ def test_a_named_load_is_never_the_first_thing_evicted():
     assert D.ESTABLISHED_HORIZON_S > 365 * day, "a yearly load must survive its own year"
 
 
+def test_a_one_run_pair_holding_real_energy_outlives_its_grace():
+    """KEEP_ENERGY_WH (2026-12-03): a load that runs once a day - an EV charge - founds a one-run pair; past its
+    grace it ranked with the one-run blips and was evicted, though it held kWh. Now it is kept like an established
+    pair, and the blips still go weakest first."""
+    hour = 3600.0
+    cap = D.MAX_PAIRS
+    det = D.Detector()
+    det.pairs = [_pair(i, 100.0 + i, 60.0, 1, last_seen=i * hour) for i in range(cap + 5)]
+    det.pairs[2].carried_wh = 10_000.0              # one 10 kWh charge, stalest but two, long past its grace
+    det.pairs[3].carried_wh = D.KEEP_ENERGY_WH / 2  # a little energy is not enough
+    det._prune(now=(cap + 4) * hour)
+    kept = {s.id for s in det.pairs}
+    assert 2 in kept, "a one-run pair holding 10 kWh was evicted"
+    assert 3 not in kept and kept.isdisjoint({0, 1, 4, 5}), sorted({0, 1, 3, 4, 5} & kept)
+
+
 def test_a_start_is_known_by_its_own_record_and_every_pair_it_starts():
     """An open run has a start and no stop yet: its name and its meter's homes
     come from where the runs of its start went - filed as the start alone
@@ -5335,7 +5351,7 @@ def test_a_carried_name_does_not_take_a_run_its_meter_owns():
 
 
 def test_a_carried_name_waits_for_a_pair_of_a_few_runs():
-    """One stray run is no load: a carried name goes back only to a pair of YOUNG_COUNT runs or more."""
+    """One stray run is no load: a carried name goes back only to a pair of NAME_RECLAIM_MIN_RUNS runs or more."""
     det = D.Detector()
     det.carry_names([{"name": "Kettle", "phases": "a", "power": {"a": 2000.0}, "duration_s": 120.0, "pf": None,
                       "where": "main"}])
@@ -5620,10 +5636,10 @@ def test_a_name_given_on_the_grid_stays_on_the_grid():
     _tree_fleet(f=f)
     kw = _kw(f.main)
     named = [x for x in kw if x.name == "Bojler"]
-    # the name waits for a pair of YOUNG_COUNT runs (INS-36 5a): the runs kept for it before then may leave a
+    # the name waits for a pair of NAME_RECLAIM_MIN_RUNS runs (INS-36 5a): the runs kept for it before then may leave a
     # younger pair beside it
     assert len(named) == 1 and named[0].count >= 4, [(x.id, x.name, x.count) for x in kw]
-    assert all(x.count < D.YOUNG_COUNT for x in kw if not x.name), [(x.id, x.name, x.count) for x in kw]
+    assert all(x.count < D.NAME_RECLAIM_MIN_RUNS for x in kw if not x.name), [(x.id, x.name, x.count) for x in kw]
     assert not f.main.orphan_names
     his = _kw(f.subs["Hiša"])
     groups = f.namable(lambda m: m == "Blaž PC", 2, 50.0)

@@ -1042,9 +1042,8 @@ INPUT_RARE_SHARE = 0.25
 # pulse of Home's Inkubator a run "in Rinse" and 262 of them a pair of
 # their own (2026-10-28).
 INPUT_DOWN = "unavailable"
-# A pair born in a setting's value with this many runs or fewer, never judged, is a fragment: see
-# Detector.retake_fragments.
-FRAGMENT_MAX_RUNS = 2
+# A pair of fewer than YOUNG_COUNT runs is a fragment (retake_fragments, fold_named_fragments); FRAGMENT_MAX_RUNS 2,
+# the same boundary under another name, was folded into YOUNG_COUNT 2026-12-03.
 NAMED_FRAGMENT_AGE_S = 86400.0    # a named fragment goes back into its signature once unseen this long (fold_named_fragments)
 # An input's CONTINUOUS state at a step - not only a change near it - is part of
 # the step's group, judged one input at a time against the state's share of the
@@ -1149,7 +1148,17 @@ MAX_PAIRS = 200
 # are excluded by evidence, not by age: they never reach 0.5.
 ESTABLISHED_EVIDENCE = 0.5
 ESTABLISHED_HORIZON_S = 400 * 86400.0
+# A pair whose runs used this much energy (Pair.energy_wh, the hours it keeps) is kept like an established one,
+# whatever its evidence (2026-12-03, the owner). Policy: worth keeping until it can be named. Before it, a load
+# that runs once a day or every few days (an EV charge, a dryer) founded a one-run pair that was evicted once its
+# grace ran out - the fair-game tier ranks by evidence, count and recency, so a 10 kWh charge and a 20 Wh blip
+# ranked alike. Benched BY=signature on the GONE=unowned card, kWh right / wrong, none -> 250 Wh: Home hidden
+# devices 23.2 / 6.1 -> 54.3 / 7.9, circuits 28.4 / 5.0 -> 59.4 / 7.3, fed 71.6 / 6.9 -> 119.6 / 9.7; third hidden
+# partition 144.1 / 7.2 -> 472.1 / 19.0; Kozolec identical. Swept 100 / 250 / 500 / 1000 Wh: 100 adds +9.8 kWh
+# wrong on Home circuits devices for +6.7 right. Library and CPU about as before (Home hidden end 517 -> 692 pairs).
+KEEP_ENERGY_WH = 250.0
 YOUNG_COUNT = 3
+NAME_RECLAIM_MIN_RUNS = 3   # a carried name returns only to a pair of this many runs (one stray run is no load; INS-36 5a)
 # Every young pair keeps PRUNE_GRACE_S's protection. A cap on how many (YOUNG_CAP 100, the most recently seen,
 # 2026-11-09) was removed 2026-12-03: benched on the card that scores evicted pairs as no one's it cost Home
 # circuits 4.3 kWh right and 6.6 kWh wrong (devices), while keeping a new pair only ~36 minutes at Home's founding
@@ -6074,7 +6083,7 @@ class Detector:
         return judged
 
     def fold_named_fragments(self, now: float) -> List["Pair"]:
-        """Once a day (Fleet._repair): a NAMED pair of FRAGMENT_MAX_RUNS runs or fewer, last seen over
+        """Once a day (Fleet._repair): a NAMED pair of fewer than YOUNG_COUNT runs, last seen over
         NAMED_FRAGMENT_AGE_S ago, goes back into its signature - its alike twin of at least YOUNG_COUNT runs, the
         one with the most (swallow), or, alike to none, the signature's biggest such pair, which takes its energy
         as carried (as ``adopt`` moves a name's: the named load's meter never steps back, the twin's figures stay
@@ -6086,7 +6095,7 @@ class Detector:
         for frag in list(self.pairs):
             # born-in ones too, as retake_fragments takes them: 172 of Home's waited on a value that came once and
             # stayed (99 the fridge's, born in Le Hottie's Keep Warm, 2026-11-09)
-            if (not frag.name or frag.count > FRAGMENT_MAX_RUNS or now - frag.last_seen < NAMED_FRAGMENT_AGE_S
+            if (not frag.name or frag.count >= YOUNG_COUNT or now - frag.last_seen < NAMED_FRAGMENT_AGE_S
                     or frag.id in moved or frag.id in keepers):
                 continue
             kin = [o for o in self.signature_of(frag)
@@ -6111,7 +6120,7 @@ class Detector:
 
     def retake_fragments(self) -> int:
         """Once, on a library stored before ``fragments_retaken`` existed: the pairs born in a setting's value
-        that have run FRAGMENT_MAX_RUNS times or fewer and were never judged go into their alike ordinary twin, the
+        that have run fewer than YOUNG_COUNT times and were never judged go into their alike ordinary twin, the
         one with the most runs and the same name (an unnamed fragment: any). ``_judge_born`` waits for ever on
         them - ``input_lift`` answers None below INPUT_MIN_RUNS - and a named load's pairs are never pruned:
         Home's Inkubator had 275 of them, 266 of one or two runs, from a washer phase carried through 19 hours of
@@ -6119,7 +6128,7 @@ class Detector:
         Returns how many were taken back."""
         moved: Dict[int, int] = {}
         for frag in list(self.pairs):
-            if not frag.born_in or frag.born_judged or frag.count > FRAGMENT_MAX_RUNS or frag.id in moved:
+            if not frag.born_in or frag.born_judged or frag.count >= YOUNG_COUNT or frag.id in moved:
                 continue
             twin = self._fragment_twin(frag, moved)
             if twin is not None:
@@ -7716,7 +7725,7 @@ class Detector:
             age = now - s.last_seen
             if s.name:
                 tiers[0].append(s)
-            elif s.evidence >= ESTABLISHED_EVIDENCE and age < ESTABLISHED_HORIZON_S:
+            elif (s.evidence >= ESTABLISHED_EVIDENCE or s.energy_wh >= KEEP_ENERGY_WH) and age < ESTABLISHED_HORIZON_S:
                 tiers[1].append(s)
             elif s.count < YOUNG_COUNT and age < PRUNE_GRACE_S:
                 tiers[2].append(s)
@@ -7946,9 +7955,9 @@ class Detector:
         the site really did change - the reason to reset by hand - nothing
         matches and the name simply never comes back, which is the right
         answer rather than a special case. Only a pair of a few runs
-        (YOUNG_COUNT), where the name was given (_placed_for): one stray run
+        (NAME_RECLAIM_MIN_RUNS), where the name was given (_placed_for): one stray run
         alike to it is no load."""
-        if pair.name or not self.orphan_names or pair.count < YOUNG_COUNT:
+        if pair.name or not self.orphan_names or pair.count < NAME_RECLAIM_MIN_RUNS:
             return
         for i, orphan in enumerate(self.orphan_names):
             if described[i].phases == pair.phases and self._placed_for(orphan, pair) and described[i].alike(pair, noise_w):
