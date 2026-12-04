@@ -8690,7 +8690,10 @@ class Fleet:
                 cands += [c for c in ((f.unfiled[0][0], 1, 2, k) if f.unfiled else None,
                                       (f.pending_main[0][0], 1, 3, k) if f.pending_main else None,
                                       (f._unvoted[0][0], 1, 4, k) if f._unvoted else None,
-                                      ((f._wait_at + 1) * MODEL_REFRESH_S, 1, 5, k)) if c is not None]
+                                      # the views' horizons first: the grid's reads each view's (_wait_of), and
+                                      # read before them it took the hour-old one - Kozolec held 118 s for an
+                                      # hour after its Inverter view had dropped to 60 (2026-12-04)
+                                      ((f._wait_at + 1) * MODEL_REFRESH_S, 1, 7 if k == 0 else 5, k)) if c is not None]
             if self._repaired_to is not None:
                 cands.append((self._repaired_to + REPAIR_DAY_S + REPAIR_WAIT_S, 1, 6, 0))
             best = min(cands, default=None)               # the first of a tie, as the strict < kept
