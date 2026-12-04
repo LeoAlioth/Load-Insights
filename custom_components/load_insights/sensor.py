@@ -1056,6 +1056,7 @@ class SolarDaySensor(CoordinatorEntity, SensorEntity):
                 "cover": {_iso(k): round(sol.cover.get(k, 0.0), 2) for k in sorted(hours)},
                 "factor": round(sol.factor, 3), "ratio": None if sol.ratio is None else round(sol.ratio, 3),
                 "window_hours": sol.window_hours, "cover_reset": sol.cover_reset, "reason": sol.reason,
+                "ceiling_kwh": None if sol.ceiling_kwh is None else round(sol.ceiling_kwh, 2),
                 "weather_fetched": self.coordinator.weather_fetched})
         return out
 

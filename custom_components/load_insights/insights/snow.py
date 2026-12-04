@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Optional, Sequence, Set, Tuple
 
 SNOWFALL_THRESHOLD_CM = 1.0
@@ -47,19 +47,23 @@ class Weather:
 
 
 def parse_open_meteo(payload: dict, tz) -> Weather:
-    """Open-Meteo forecast API ``hourly`` block -> Weather keyed by local hour."""
+    """Open-Meteo forecast API ``hourly`` block -> Weather keyed by local hour start.
+
+    Snowfall and irradiance are Open-Meteo's sum / mean over the PRECEDING hour, so the value
+    labelled 12:00 is the hour that starts at 11:00 (Kozolec 3 Dec: GTI peaks at label 12, the
+    panels in the 11:00 hour); snow depth and temperature are instants, kept at their label."""
     h = payload.get("hourly") or {}
     keys = [datetime.fromisoformat(t).replace(tzinfo=tz).timestamp() for t in h.get("time", [])]
 
-    def col(name):
+    def col(name, shift=0):
         vals = h.get(name) or []
-        return {k: float(v) for k, v in zip(keys, vals) if v is not None}
+        return {k - shift: float(v) for k, v in zip(keys, vals) if v is not None}
 
     return Weather(
-        snowfall_cm=col("snowfall"),
+        snowfall_cm=col("snowfall", 3600),
         snow_depth_m=col("snow_depth"),
         temp_c=col("temperature_2m"),
-        poa_wm2=col("global_tilted_irradiance"),
+        poa_wm2=col("global_tilted_irradiance", 3600),
     )
 
 
@@ -93,7 +97,20 @@ def cover_series(weather: Weather, tilt_deg: float, hours: Sequence[float],
 
 FADE_HOURS = 6
 FACTOR_MIN = 0.3
-FACTOR_MAX = 1.3
+FACTOR_MAX = 2.0            # with a clear-sky ceiling for the day (the owner, 2026-12-04)
+FACTOR_MAX_UNBOUNDED = 1.3  # without one (no location, or too little measured history for k)
+# The raw forecast misses the low-sun hours' shape (Kozolec 3 Dec: 08:00 forecast 0.19 kWh, made 2.98)
+# while its midday level is near; so the check reads only hours forecast at least this share of the
+# peak within 12 h either side. Backtest 25 Nov - 3 Dec (tests/snow_backtest.py): 3 Dec's 10:05
+# factor 2.0 -> none (too few hours), later views 1.30 / 1.24 / 1.15 / 1.20; 0.25 and 0.40 alike.
+WINDOW_PEAK_SHARE = 0.25
+# Clear-sky ceiling: today's total never above K x the clear-sky plane-of-array energy, K (kWh per
+# kWh/m2) the CS_PERCENTILE of measured / clear-sky over the last CS_LOOKBACK_DAYS. Seasonal: this
+# simple clear-sky model reads low in winter (Kozolec k 7.3 in June, 12.5 in December), so 30 days.
+CS_LOOKBACK_DAYS = 30
+CS_PERCENTILE = 0.99
+CS_MIN_POA = 0.2     # kWh/m2 in the hour: only hours with real sun fit K
+CS_MIN_HOURS = 24
 RESET_LOW = 0.3
 RESET_HIGH = 0.8
 CLEAR_COVER = 0.2
@@ -119,6 +136,67 @@ class Correction:
     window_hours: int
     cover_reset: Optional[str]
     reason: Optional[str]
+    ceiling_kwh: Optional[float] = None   # today's clear-sky ceiling, on the raw footing
+
+
+def clear_poa(ts: float, lat: float, lon: float, tilt_deg: float, azimuth_deg: float) -> float:
+    """Clear-sky plane-of-array W/m2 at the instant ``ts`` (UTC seconds): NOAA sun position, Meinel's
+    beam 1367 x 0.7^(AM^0.678), sky diffuse 0.1 x beam, isotropic sky, ground albedo 0.2. Crude on
+    purpose; K absorbs its level, ``CS_LOOKBACK_DAYS`` its season. ``azimuth_deg`` compass (180 south)."""
+    n = datetime.fromtimestamp(ts, tz=timezone.utc).timetuple().tm_yday
+    g = 2 * math.pi / 365 * (n - 1 + ((ts % 86400) / 3600 - 12) / 24)
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                    - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    ha = math.radians(((ts % 86400) / 60 + eqt + 4 * lon) / 4 - 180)
+    la = math.radians(lat)
+    cz = math.sin(la) * math.sin(decl) + math.cos(la) * math.cos(decl) * math.cos(ha)
+    if cz <= 0.02:
+        return 0.0
+    zen = math.acos(cz)
+    sun_az = math.atan2(math.sin(ha), math.cos(ha) * math.sin(la) - math.tan(decl) * math.cos(la)) + math.pi
+    am = 1 / (cz + 0.50572 * (96.07995 - math.degrees(zen)) ** -1.6364)
+    dni = 1367 * 0.7 ** (am ** 0.678)
+    dhi = 0.1 * dni
+    t, a = math.radians(tilt_deg), math.radians(azimuth_deg)
+    cos_aoi = cz * math.cos(t) + math.sin(zen) * math.sin(t) * math.cos(sun_az - a)
+    return max(0.0, dni * cos_aoi) + dhi * (1 + math.cos(t)) / 2 + 0.2 * (dni * cz + dhi) * (1 - math.cos(t)) / 2
+
+
+def hour_clear_kwh_m2(h: float, lat: float, lon: float, tilt_deg: float, azimuth_deg: float) -> float:
+    """Clear-sky plane-of-array energy over the hour starting at ``h``, kWh/m2 (four samples)."""
+    return sum(clear_poa(h + 450 + 900 * i, lat, lon, tilt_deg, azimuth_deg) for i in range(4)) / 4000
+
+
+def site_k(measured_kwh: Dict[float, float], clear: Dict[float, float], now_key: float) -> Optional[float]:
+    """kWh per clear-sky kWh/m2 the array makes at its best: the ``CS_PERCENTILE`` of measured / clear
+    over the last ``CS_LOOKBACK_DAYS``, hours with at least ``CS_MIN_POA``; None under ``CS_MIN_HOURS``."""
+    since = now_key - CS_LOOKBACK_DAYS * 86400
+    r = sorted(v / clear[h] for h, v in measured_kwh.items()
+               if since <= h < now_key and clear.get(h, 0.0) >= CS_MIN_POA)
+    return r[int(CS_PERCENTILE * (len(r) - 1))] if len(r) >= CS_MIN_HOURS else None
+
+
+def daylight(clear: Dict[float, float], now_key: float) -> Tuple[list, list]:
+    """The current (or, at night, the coming) daylight span by the clear sky: its hours before
+    ``now_key`` and from ``now_key`` on. Time-zone free: a day is where the sun is up."""
+    before, h = [], now_key - 3600
+    while clear.get(h, 0.0) > 0:
+        before.append(h)
+        h -= 3600
+    after, h = [], now_key
+    while h < now_key + 24 * 3600 and not (after and clear.get(h, 0.0) <= 0):
+        if clear.get(h, 0.0) > 0:
+            after.append(h)
+        h += 3600
+    return before, after
+
+
+def _shoulders_out(forecast: Dict[float, float]) -> Dict[float, float]:
+    """The hours forecast at least ``WINDOW_PEAK_SHARE`` of the peak within 12 h either side."""
+    return {h: v for h, v in forecast.items()
+            if v >= WINDOW_PEAK_SHARE * max(forecast.get(h + 3600 * i, 0.0) for i in range(-12, 13))}
 
 
 def _window(measured_kwh, forecast_kwh, throttled, now_key, window, floor_kwh, lookback_h):
@@ -157,11 +235,14 @@ def _sum(dicts: Sequence[Dict[float, float]]) -> Dict[float, float]:
 
 
 def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: Dict[float, float],
-            throttled: Set[float], now_key: float, scale: float = 1.0) -> Correction:
+            throttled: Set[float], now_key: float, scale: float = 1.0,
+            lat: Optional[float] = None, lon: Optional[float] = None) -> Correction:
     """Raw forecast x (1 - snow cover) x fading conditions factor, per array, summed.
 
     ``hourly_kwh`` stays before ``production_scale``; ``scale`` only puts the
-    measured check on the same footing as the planner.
+    measured check on the same footing as the planner. With ``lat`` / ``lon`` and
+    enough measured history the factor may reach ``FACTOR_MAX`` under today's
+    clear-sky ceiling; otherwise it stops at ``FACTOR_MAX_UNBOUNDED``.
     """
     raw = _sum([a.raw_kwh for a in arrays])
     if not arrays or weather is None:
@@ -173,7 +254,14 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
     def modelled(cs):
         return _sum([{h: v * (1 - c[h]) for h, v in a.raw_kwh.items()} for a, c in zip(arrays, cs)])
 
-    scaled_raw = {h: v * scale for h, v in raw.items()}
+    scaled_raw = _shoulders_out({h: v * scale for h, v in raw.items()})
+    ceiling, clear, k = None, {}, None
+    if lat is not None and lon is not None and scale > 0:
+        g = arrays[0]
+        clear = {h: hour_clear_kwh_m2(h, lat, lon, g.tilt_deg, g.azimuth_deg)
+                 for h in set(measured_kwh) | {now_key + 3600 * i for i in range(-24, 25)}}
+        k = site_k({h: v / scale for h, v in measured_kwh.items()}, clear, now_key)
+    cap = FACTOR_MAX if k is not None else FACTOR_MAX_UNBOUNDED
     ratio, n = measured_ratio(measured_kwh, scaled_raw, throttled, now_key, lookback_h=COVER_LOOKBACK_H)
     reset, factor = None, 1.0
     if ratio is not None:
@@ -198,9 +286,10 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
                        **cover_series(weather, a.tilt_deg, ahead, start, hold)} for a, c in zip(arrays, covers)]
             factor = ratio / (1 - start) if start < 1 else 1.0
         else:
-            f, _ = measured_ratio(measured_kwh, {h: v * scale for h, v in mod.items()}, throttled, now_key)
+            f, _ = measured_ratio(measured_kwh, _shoulders_out({h: v * scale for h, v in mod.items()}),
+                                  throttled, now_key)
             factor = f if f is not None else 1.0
-        factor = min(FACTOR_MAX, max(FACTOR_MIN, factor))
+        factor = min(cap, max(FACTOR_MIN, factor))
 
     mod = modelled(covers)
     out = {}
@@ -210,6 +299,20 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
             out[h] = v * (1 + (factor - 1) * max(0.0, 1 - ahead / FADE_HOURS))
         else:   # an hour that is over: what came in, back on the raw footing
             out[h] = measured_kwh[h] / scale if h in measured_kwh and scale > 0 else v
+    if k is not None:
+        before, after = daylight(clear, now_key)
+        ceiling = k * sum(clear[h] for h in before + after)
+        if factor > 1:
+            # the day (in so far + rest) never above the ceiling; it only limits the scale-up
+            so_far = sum(out.get(h, 0.0) for h in before)
+            base = sum(mod.get(h, 0.0) for h in after)
+            up = sum(out.get(h, 0.0) for h in after)
+            room = max(base, ceiling - so_far)
+            if up > room:
+                cut = (room - base) / (up - base)
+                for h in after:
+                    if h in out:
+                        out[h] = mod[h] + (out[h] - mod[h]) * cut
     cover = {}
     for h in raw:
         tot = raw[h]
@@ -219,7 +322,7 @@ def correct(arrays: Sequence[Array], weather: Optional[Weather], measured_kwh: D
             continue
         cover[h] = (sum(a.raw_kwh.get(h, 0.0) * c.get(h, 0.0) for a, c in zip(arrays, covers)) / tot
                     if tot else sum(c.get(h, 0.0) for c in covers) / len(covers))
-    return Correction(out, raw, cover, factor, ratio, n, reset, None)
+    return Correction(out, raw, cover, factor, ratio, n, reset, None, ceiling)
 
 
 FROZEN_KEEP_H = 24 * 400   # a year of hours for the Energy dashboard's past days, and a little over

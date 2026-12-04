@@ -958,7 +958,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
             full = full if full is not None else opts.get(CONF_PLAN_FULL_SOC, PLAN_DEFAULTS[CONF_PLAN_FULL_SOC])
         throttled = await self._throttled_hours(list(opts.get(CONF_SOLAR_LIMIT_ENTITIES) or []), soc_history, full, now)
         scale = opts.get(CONF_PLAN_PRODUCTION_SCALE, PLAN_DEFAULTS[CONF_PLAN_PRODUCTION_SCALE])
-        return snow.correct(arrays, weather, measured, throttled, floor_hour(now).timestamp(), scale)
+        return snow.correct(arrays, weather, measured, throttled, floor_hour(now).timestamp(), scale, lat, lon)
 
     async def _input_signal(self, eid: str, start: datetime, now: datetime,
                             horizon_keys: List[float]) -> Tuple[Optional[CalendarSignals], str]:

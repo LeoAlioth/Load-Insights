@@ -106,9 +106,10 @@ def test_parse_open_meteo_keys_hours_locally():
         },
     }
     w = S.parse_open_meteo(payload, TZ)
-    assert list(w.snowfall_cm) == H[:3]
-    assert w.snowfall_cm[H[1]] == 1.4 and w.snow_depth_m[H[2]] == 0.07
-    assert w.temp_c[H[0]] == -3.0 and w.poa_wm2[H[0]] == 0.0
+    # snowfall and irradiance are the preceding hour's: the 01:00 label is the hour starting 00:00
+    assert list(w.snowfall_cm) == [H[0] - 3600, H[0], H[1]]
+    assert w.snowfall_cm[H[0]] == 1.4 and w.snow_depth_m[H[2]] == 0.07
+    assert w.temp_c[H[0]] == -3.0 and w.poa_wm2[H[0] - 3600] == 0.0 and H[2] not in w.poa_wm2
 
 
 # --- measured check and the combined correction ---------------------------
@@ -168,7 +169,7 @@ def test_conditions_factor_fades_and_clamps():
     assert abs(c.hourly_kwh[H[18]] - 2.0) < 1e-9
     assert c.hourly_kwh[H[10]] == 1.2 and c.hourly_kwh[H[8]] == 2.0  # past hours: measured, else cover only
     hi = S.correct([S.Array(30, 180, raw)], w, {H[i]: 6.0 for i in (9, 10, 11)}, set(), NOW)
-    assert hi.factor == 1.3
+    assert hi.factor == S.FACTOR_MAX_UNBOUNDED == 1.3   # no location: no ceiling, the old cap
 
 
 def test_ratio_is_against_the_scaled_forecast():
@@ -265,6 +266,71 @@ def test_dashboard_past_hours_are_the_frozen_forecast_else_raw():
                         {}, 1.0, None, 0, None, None)
     out = S.dashboard_hours(corr, {H[10]: 0.7, H[3]: 0.0}, NOW)
     assert out == {H[3]: 0.0, H[9]: 2.0, H[10]: 0.7, NOW: 0.5, H[13]: 0.6}, out
+
+
+
+
+# --- clear-sky ceiling and the low-sun hours (INS-42 follow-up, 2026-12-04) --
+
+LAT, LON = 46.084, 14.233
+
+
+def clear(h):
+    return S.hour_clear_kwh_m2(h, LAT, LON, 36, 174)
+
+
+def test_clear_sky_is_dark_at_night_and_peaks_near_noon():
+    assert S.clear_poa(H[2] + 1800, LAT, LON, 36, 174) == 0.0
+    day = [clear(H[i]) for i in range(24)]
+    assert max(range(24), key=lambda i: day[i]) == 11, day   # Ljubljana's solar noon ~11:50 CET
+    june = datetime(2026, 6, 21, tzinfo=TZ).timestamp()
+    assert sum(S.hour_clear_kwh_m2(june + 3600 * i, LAT, LON, 36, 174) for i in range(24)) > 2 * sum(day)
+
+
+def history(k, days=30):
+    """k x clear sky for every hour of the `days` before T0 (kWh)."""
+    return {T0 - 3600 * i: k * clear(T0 - 3600 * i) for i in range(1, days * 24 + 1)}
+
+
+def test_low_sun_hours_do_not_inflate_the_factor():
+    # the raw forecast misses the 08:00 hour; midday is right
+    raw = {H[i]: 5 * clear(H[i]) for i in range(48)}
+    raw[H[8]] = 0.1 * clear(H[8])
+    meas = {H[i]: 5 * clear(H[i]) for i in (8, 9, 10)}
+    c = S.correct([S.Array(36, 174, raw)], weather(48, depth=0.0), meas, set(), H[11])
+    assert abs(c.factor - 1.0) < 1e-9, c.factor
+
+
+def test_factor_passes_the_old_cap_only_under_a_ceiling():
+    raw = {H[i]: 5 * clear(H[i]) for i in range(48)}
+    meas = {**history(10), **{H[i]: 8.5 * clear(H[i]) for i in (9, 10, 11)}}   # ratio 1.7
+    w = weather(48, depth=0.0)
+    free = S.correct([S.Array(36, 174, raw)], w, meas, set(), NOW)
+    assert free.factor == 1.3 and free.ceiling_kwh is None
+    held = S.correct([S.Array(36, 174, raw)], w, meas, set(), NOW, lat=LAT, lon=LON)
+    assert abs(held.factor - 1.7) < 1e-9, held.factor
+    assert abs(held.ceiling_kwh - 10 * sum(clear(H[i]) for i in range(24))) < 1e-6
+    no_history = S.correct([S.Array(36, 174, raw)], w, {H[i]: 8.5 * clear(H[i]) for i in (9, 10, 11)},
+                           set(), NOW, lat=LAT, lon=LON)
+    assert no_history.factor == 1.3 and no_history.ceiling_kwh is None
+
+
+def test_the_ceiling_cuts_the_day_but_never_below_the_uncorrected_rest():
+    raw = {H[i]: 5 * clear(H[i]) for i in range(48)}
+    rest = [H[i] for i in range(12, 24) if clear(H[i]) > 0]
+    today = {H[i]: 10 * clear(H[i]) for i in range(9, 12)}   # ratio 2 this morning
+
+    def run(k):
+        c = S.correct([S.Array(36, 174, raw)], weather(48, depth=0.0), {**history(k), **today}, set(), NOW,
+                      lat=LAT, lon=LON)
+        assert c.factor == 2.0, c.factor
+        return c, sum(c.hourly_kwh[H[i]] for i in range(24))
+    low, _ = run(4)      # the morning alone is past the ceiling: the rest stays uncorrected, never lower
+    assert all(abs(low.hourly_kwh[h] - raw[h]) < 1e-9 for h in rest)
+    mid, day = run(8)    # room for part of the scale-up: the day lands on the ceiling
+    assert abs(day - mid.ceiling_kwh) < 1e-6 and all(mid.hourly_kwh[h] > raw[h] for h in rest[:2]), day
+    high, day = run(12)  # room for all of it: untouched
+    assert day < high.ceiling_kwh and abs(high.hourly_kwh[NOW] - 2 * raw[NOW]) < 1e-9
 
 
 if __name__ == "__main__":
