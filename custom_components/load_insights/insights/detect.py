@@ -4101,6 +4101,9 @@ class Pair:
     day_wh: List[float] = field(default_factory=lambda: [0.0] * 7)
     level_count: float = 1.0
     name: Optional[str] = None
+    # the carried name a reset gave back to this pair's signature (_reclaim): what it carries on at the next reset,
+    # never its own figures - one wrong reclaim became an entry per pair, 99 for Hladilnik Hisa (2026-12-04)
+    name_from: Optional[dict] = None
     # an unnamed pair that may be what this named one BECAME
     successor_id: Optional[int] = None
     # Energy inherited from a fingerprint whose name moved here. Kept apart
@@ -4703,7 +4706,7 @@ class Pair:
                 "interval_s": _trim(self.interval_s, 1),
                 "hour_wh": [_trim(x, 1) for x in self.hour_wh],
                 "day_wh": [_trim(x, 1) for x in self.day_wh],
-                "level_count": _trim(self.level_count, 3), "name": self.name,
+                "level_count": _trim(self.level_count, 3), "name": self.name, "name_from": self.name_from,
                 "last_start": self.last_start, "locations": self.locations,
                 "power_mad": _trim(self.power_mad, 1), "pf_mad": _trim(self.pf_mad, 4),
                 "runs": [[_trim(x, 1), _trim(y, 1)] for x, y in self.runs[-RUN_MEMORY:]],
@@ -4727,7 +4730,7 @@ class Pair:
                    count=d["count"], first_seen=d["first_seen"], last_seen=d["last_seen"], interval_s=d.get("interval_s"),
                    hour_wh=list(d.get("hour_wh") or [0.0] * 24),
                    day_wh=list(d.get("day_wh") or [0.0] * 7),
-                   level_count=d.get("level_count", 1.0), name=d.get("name"),
+                   level_count=d.get("level_count", 1.0), name=d.get("name"), name_from=d.get("name_from"),
                    last_start=d.get("last_start"), locations=dict(d.get("locations") or {}),
                    power_mad=d.get("power_mad", 0.0), pf_mad=d.get("pf_mad", 0.0),
                    runs=[tuple(x) for x in (d.get("runs") or [])], inrush_w=d.get("inrush_w", 0.0),
@@ -7906,10 +7909,19 @@ class Detector:
         # top of another dropped every name whose load had not run in between
         # (Home, 2026-09-29: the floor mat, the kiln and the washer). Each carries where it was given
         # (most_specific): it may come back only there (_placed_for, INS-36 5a)
-        return [{"name": pair.name, "phases": pair.phases, "power": dict(pair.power),
-                 "duration_s": pair.duration_s, "pf": pair.pf,
-                 "where": most_specific(pair.locations, pair.count, parents)}
-                for pair in self.pairs if pair.name] + [dict(o) for o in self.orphan_names]
+        # A signature a reset gave its name back carries on the entry it matched, once (name_from)
+        out = []
+        for pair in self.pairs:
+            if not pair.name:
+                continue
+            if pair.name_from and pair.name_from.get("name") == pair.name:
+                if pair.name_from not in out:
+                    out.append(dict(pair.name_from))
+                continue
+            out.append({"name": pair.name, "phases": pair.phases, "power": dict(pair.power),
+                        "duration_s": pair.duration_s, "pf": pair.pf,
+                        "where": most_specific(pair.locations, pair.count, parents)})
+        return out + [dict(o) for o in self.orphan_names]
 
     def carry_names(self, descriptors: List[dict]) -> None:
         """Take names into a fresh library."""
@@ -7965,7 +7977,7 @@ class Detector:
         for i, orphan in enumerate(self.orphan_names):
             if described[i].phases == pair.phases and self._placed_for(orphan, pair) and described[i].alike(pair, noise_w):
                 for m in self.signature_of(pair):
-                    m.name = orphan.get("name")
+                    m.name, m.name_from = orphan.get("name"), dict(orphan)
                     self._touch(m.id)
                 self.orphan_names.pop(i)
                 described.pop(i)
@@ -7977,7 +7989,7 @@ class Detector:
             if pair.id == pair_id:
                 name = (name or "").strip() or None
                 for m in self.signature_of(pair):       # a signature is named, not a pair
-                    m.name = name
+                    m.name, m.name_from = name, None    # the owner's word: carried as the pairs themselves
                     self._touch(m.id)
                 return True
         return False

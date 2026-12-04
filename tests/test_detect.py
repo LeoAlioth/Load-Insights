@@ -3044,6 +3044,24 @@ def test_a_pair_a_waiting_name_passed_over_is_asked_again_once_it_changes():
     assert pair.name == "Kiln" and det.orphan_names == []
 
 
+def test_a_name_a_reset_gave_back_is_carried_as_what_it_matched_not_as_the_pair():
+    """Home, Hladilnik Hisa 2026-12-04: a reclaim names the whole signature, and at the next reset every named
+    pair became a carried name of its own - one wrong reclaim turned into many entries, 99 for one fridge. A
+    reclaimed signature now carries on the entry it matched, once; a name the owner gives carries the pair."""
+    kiln = {"name": "Kiln", "phases": "a", "power": {"a": 3000.0}, "duration_s": 48.0, "pf": None}
+    det = D.Detector()
+    det.carry_names([dict(kiln)])
+    a, b = _pair(5, 3010.0, 48.0, count=3, signature=7), _pair(6, 2600.0, 50.0, count=3, signature=7)
+    det.pairs = [a, b]
+    det._reclaim_all(10.0)
+    assert a.name == b.name == "Kiln"
+    assert det.name_descriptors() == [kiln]                           # once, as it was carried
+    back = D.Detector.from_dict(det.to_dict())
+    assert back.name_descriptors() == [kiln]                          # kept across a store
+    det.rename(a.id, "Kiln")                                          # the owner says so: the pairs themselves
+    assert sorted(o["power"]["a"] for o in det.name_descriptors()) == [2600.0, 3010.0]
+
+
 def test_a_reset_on_a_reset_keeps_the_names_still_waiting():
     """Home, 2026-09-29: a second reset fifteen minutes after the first
     dropped the mat, the kiln and the washer - none had run in between, so
