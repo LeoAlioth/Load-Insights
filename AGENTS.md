@@ -44,7 +44,7 @@ Not loaded automatically. Read the file for the folder you are working in:
 
 Reference docs (not loaded automatically):
 
-- `dev/TODO.md`: the backlog in three sections, every entry in exactly one - needs code work / built, waiting for live validation only / deferred (the owner, 2026-11-30; the same shape as Load Juggler's) - and the standing decisions: priorities, the current stage of the cross-meter edges work, parked items. Read it before starting detection or forecast work.
+- `dev/TODO.md`: the backlog in three sections, every entry in exactly one - needs code work / built, waiting for live validation only / deferred (the owner, 2026-11-30; the same shape as Load Juggler's); an entry moved to the second section gets a **Check on:** date - or the event it waits for - counted from its install or from the last reset that cleared what it is judged on (the owner, 2026-12-04) - and the standing decisions: priorities, the current stage of the cross-meter edges work, parked items. Read it before starting detection or forecast work.
 - `docs/sites.md`: how the sites are wired, which readings can be trusted, Shelly reporting, operating notes for the Home Assistant instances. Read it before naming a cluster or building a house figure.
 - `docs/bench-machine.md`: the Windows/WSL bench machine and how to reach it.
 - `docs/history.md`: the dated design log, first dumps and experiment results. Long; read it to learn why something is the way it is.

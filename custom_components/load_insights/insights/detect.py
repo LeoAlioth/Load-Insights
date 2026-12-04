@@ -165,6 +165,17 @@ CHANGE_DRIVEN_MIN_GAPS = 100
 # and 1.0 s - and nothing between (the owner: some meters do update every second).
 SAME_UPDATE_S = 0.5
 SUSTAIN_SAMPLES = 2            # a level change must hold this many samples...
+# A reading that only ever takes a few exact values (Home's Cistilna naprava: a template, 115 W while its
+# plug is on, else 0) is written whole the moment it changes - never caught halfway - so it needs no
+# confirmation: its latency is the floor (PhaseState.discrete, INS-39 2026-12-04; read as a meter polled every
+# ~38 s it waited 116 s and held the grid that far behind). Counts, not watts: more distinct values than this
+# and it is a measured reading; and only once this many readings have been seen, so a plug at 0 W
+# after a restart is not taken for one.
+DISCRETE_LEVELS_MAX = 4
+DISCRETE_MIN_READINGS = 50
+# ...and written only when it changes: a polled meter repeats its value every interval, a template never - but
+# a Home Assistant restart writes the unchanged state once, so a share, not none
+DISCRETE_REPEAT_SHARE = 0.05
 SUSTAIN_SECONDS = 5.0          # ...and this long, until the reading's own interval is known
 # ...and at least this many of the reading's OWN measured sample intervals,
 # which is what the guard needed all along: SUSTAIN_SECONDS is below both
@@ -2381,6 +2392,10 @@ class PhaseState:
     # every gap between this phase's readings (SAME_UPDATE_S to 120 s), the last CADENCE_GAPS: what tells a meter
     # that reports on change from a polled one - see SUSTAIN_CADENCES_CHANGE
     all_gaps: List[float] = field(default_factory=list)
+    # the exact values read so far (DISCRETE_LEVELS_MAX), None once there were more; and how many readings
+    levels: Optional[List[float]] = field(default_factory=list)
+    levels_n: int = 0
+    levels_rep: int = 0
     change_driven: bool = field(default=False, repr=False, compare=False, metadata=DERIVED)
     # the settings page's answer for this meter (Fleet.cadence_forced): None leaves it to _classify
     forced: Optional[bool] = field(default=None, repr=False, compare=False, metadata=DERIVED)
@@ -2588,6 +2603,13 @@ class PhaseState:
             else:
                 return before + self.process(ts, w, q, pv)
         if not held:
+            if self.levels is not None:
+                self.levels_n += 1
+                self.levels_rep += self.raw_last is not None and self.raw_last[1] == w
+                if w not in self.levels:
+                    self.levels.append(w)
+                    if len(self.levels) > DISCRETE_LEVELS_MAX:
+                        self.levels = None
             self.raw_last = (ts, w)
         if held:
             pass                          # not a reading: no cadence, no quantum
@@ -2952,6 +2974,12 @@ class PhaseState:
         short = ordered[int(MOVING_PERCENTILE * (n - 1))]
         self.change_driven = n - bisect.bisect_right(ordered, CHANGE_DRIVEN_TAIL * short) > CHANGE_DRIVEN_SHARE * n
 
+    @property
+    def discrete(self) -> bool:
+        """Does this reading only ever take a few exact values - see DISCRETE_LEVELS_MAX."""
+        return (self.levels is not None and len(self.levels) >= 2 and self.levels_n >= DISCRETE_MIN_READINGS
+                and self.levels_rep <= DISCRETE_REPEAT_SHARE * self.levels_n)
+
     def latency(self) -> float:
         """How long after a moment this reading's data about it is complete -
         how long a new level must go uncontradicted to be confirmed, a
@@ -2970,7 +2998,7 @@ class PhaseState:
         on another meter - the horizon, a house session's wait, the meters'
         tolerances - waits for the lag (Fleet._declare_lag). SUSTAIN_SECONDS
         until a repeat interval is measured."""
-        if not self.interval:
+        if not self.interval or self.discrete:
             return max(SUSTAIN_SECONDS, self.lag)
         return max((SUSTAIN_CADENCES_CHANGE if self.on_change else SUSTAIN_CADENCES) * self.interval, self.lag)
 
@@ -3992,6 +4020,7 @@ class PhaseState:
                 "open_edges": [o.as_list() for o in self.open_edges], "last_ts": self.last_ts,
                 "raw_last": list(self.raw_last) if self.raw_last else None, "lag": self.lag, "lead": self.lead,
                 "floor_zero": self.floor_zero, "moving_gaps": [_trim(x, 2) for x in self.moving_gaps], "all_gaps": [_trim(x, 2) for x in self.all_gaps],
+                "levels": self.levels, "levels_n": self.levels_n, "levels_rep": self.levels_rep,
                 # what a pass was in the middle of deciding - see test_a_restart_is_only_a_pause
                 "moved": self._moved, "ended_upto": self.ended_upto, "last_step_ts": self.last_step_ts,
                 "steady_ts": self.steady_ts, "steady_before": self.steady_before, "pv_last": self.pv_last,
@@ -4019,6 +4048,8 @@ class PhaseState:
                    raw_last=tuple(d["raw_last"]) if d.get("raw_last") else None, lag=float(d.get("lag") or 0.0),
                    lead=float(d.get("lead") or 0.0),
                    floor_zero=bool(d.get("floor_zero", False)), moving_gaps=list(d.get("moving_gaps") or []), all_gaps=list(d.get("all_gaps") or []),
+                   levels=None if "levels" in d and d["levels"] is None else list(d.get("levels") or []),
+                   levels_n=int(d.get("levels_n") or 0), levels_rep=int(d.get("levels_rep") or 0),
                    _moved=bool(d.get("moved", False)), ended_upto=d.get("ended_upto"),
                    last_step_ts=d.get("last_step_ts"), steady_ts=d.get("steady_ts"),
                    steady_before=d.get("steady_before"), pv_last=d.get("pv_last"), _stood=d.get("stood"),

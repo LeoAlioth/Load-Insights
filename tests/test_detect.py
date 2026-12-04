@@ -7251,6 +7251,28 @@ def test_the_base_load_is_the_hour_of_days_minimum_not_the_idle_floor():
     assert abs(st.base_load_at(day0 + 15 * 86400.0 + 3600.0 * 2.5) - 150.0) < 1e-6
 
 
+def test_a_reading_of_a_few_exact_values_is_complete_at_once():
+    """INS-39, 2026-12-04: Home's Cistilna naprava is a template, 115 W while its plug is on, else 0, written
+    the moment the switch flips. Read as a meter polled every ~38 s, a new level waited three intervals (116 s)
+    to be confirmed, and the grid was read that far behind it (Hisa 18 s of its own + 113 s). A reading that
+    only ever takes a few exact values is never caught halfway: its latency is the floor, not its cadence's.
+    A measured reading (a plug's watts) never qualifies."""
+    t = T0
+    tpl, plug = D.PhaseState(), D.PhaseState()
+    for k in range(120):
+        t += 30.0 + (k % 5) * 4.0                      # on/off spells of 30-46 s
+        tpl.process(t, 115.0 if k % 2 else 0.0)
+        plug.process(t, (60.0 + (k % 7) * 0.3) if k % 2 else 0.0)
+    assert tpl.discrete and not plug.discrete
+    assert tpl.latency() == max(D.SUSTAIN_SECONDS, tpl.lag)
+    assert plug.latency() >= 3 * 30.0
+    assert D.PhaseState.from_dict(tpl.to_dict()).discrete
+    fresh = D.PhaseState()                             # too few readings yet to call it a template
+    for k in range(10):
+        fresh.process(T0 + 30.0 * k, 115.0 if k % 2 else 0.0)
+    assert not fresh.discrete
+
+
 def test_the_smoothing_never_lifts_an_hour_above_its_own_minimum():
     """INS-37, 2026-12-04: the 3 h mean lifted a low hour by its high neighbours - Hisa read
     309 W against a 159 W draw, the floor heating at ~380 W the hours either side. The
