@@ -309,8 +309,8 @@ def energy_site(hass: HomeAssistant, prefs) -> SiteModel:
 
 
 def meter_devices(hass: HomeAssistant, device_id: str) -> List[str]:
-    """The device and the devices that hang off it (via_device_id) - see
-    device_rows.
+    """The device and the devices that hang off it (via_device_id, or 2026.12's
+    parent_device_id) - see device_rows.
 
     Looked for among the devices of the meter's own config entries:
     `registry.devices` used as a mapping (`.values()` too) is deprecated from
@@ -330,10 +330,28 @@ def meter_devices(hass: HomeAssistant, device_id: str) -> List[str]:
             entry_ids = meter.config_entries
         ids += dict.fromkeys(d.id for entry_id in entry_ids
                              for d in dr.async_entries_for_config_entry(devices, entry_id)
-                             if d.via_device_id == device_id)
+                             # 2026.12's sub-devices point with parent_device_id and carry no via_device_id:
+                             # Home's Shelly Pro 3EM phases, after which Hisa and Mansarda were read as one
+                             # channel and their names never came back (2026-12-02)
+                             if device_id in (getattr(d, "parent_device_id", None),
+                                              getattr(d, "via_device_id", None)))
     except Exception:                        # a registry we cannot read is not fatal
         pass
     return ids
+
+
+def channels_changed(stored: Optional[Dict[str, List[str]]], now: Dict[str, List[str]],
+                     learned: Dict[str, List[str]]) -> bool:
+    """Is a meter read through other channels than its library was learned on, so the library must start again
+    (names kept)? A channel's label means another reading then: Hisa's ``a`` was its total while Home Assistant
+    2026.12 hid its phase devices (2026-12-02), and its phase A once they are found again. ``stored``: the
+    channels as last resolved (None before they were stored: the detectors' own ``learned`` channels decide, a
+    meter of one learned channel now read through several, or one learned on a channel it no longer has). A
+    meter new or gone is no change."""
+    if stored is None:
+        return any(learned.get(n) and (set(learned[n]) - set(ch) or (len(ch) > 1 and len(learned[n]) == 1))
+                   for n, ch in now.items())
+    return any(n in stored and sorted(stored[n]) != sorted(ch) for n, ch in now.items())
 
 
 def area_id(hass: HomeAssistant, entity_id: Optional[str]) -> Optional[str]:
@@ -513,6 +531,9 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         # window - once, as soon as it has an hour (async_backfill_statistics).
         # Stored, so a restart before then still carries it
         self.carries: Dict[str, List[str]] = {}
+        # meter -> the channels it is read through (_channels_changed); stored. None: nothing stored yet
+        self.channels: Optional[Dict[str, List[str]]] = None
+        self._channels_reset = False
         self.last_run: Optional[datetime] = None
         # seconds the last pass spent reading the recorder and detecting, and
         # the hours it covered: where a backfill's time goes
@@ -1574,6 +1595,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         yield "last_processed", self.last_processed.isoformat() if self.last_processed else None
         yield "refiling", self.refiling
         yield "carry", self.carries
+        yield "channels", self.channels
         yield "generation", DETECTOR_GENERATION
 
     def _write_store(self) -> None:
@@ -1737,6 +1759,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             raw = {}
         await self.autonamer.async_load()
         self.fleet = Fleet.from_dict(raw.get("fleet"))
+        self.channels = raw.get("channels")           # before _refresh_config, which compares with it
         if orphans:
             self.fleet.carry_names(orphans)
         self.fleet.main.tz_offset_s = dt_util.now().utcoffset().total_seconds()
@@ -1808,6 +1831,15 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         except Exception:  # noqa: BLE001 - a missing dashboard is not an error
             self._site = None
         await self._refresh_submeters()
+        now = {n: sorted(k[len("power_"):] for k, v in m["fields"].items() if k.startswith("power_") and v)
+               for n, m in self.submeters.items()}
+        # learned: the channels that ever gave a reading (a detector holds all three phases, read or not)
+        learned = {n: [p for p, st in det.phases.items() if st.last_ts is not None] for n, det in self.fleet.subs.items()}
+        if channels_changed(self.channels, now, learned):
+            _LOGGER.warning("A meter's channels changed (%s); learning again, names kept",
+                            ", ".join(n for n in now if sorted((self.channels or {}).get(n) or []) != now[n]))
+            self._channels_reset = True
+        self.channels = now
         self._resolve_memo = {}                      # the triples resolved again (_coherent_triple)
         for name, meter in self.all_submeters.items():
             if meter.get("ignored"):
@@ -2133,6 +2165,10 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         Energy dashboard list when what it lists changed (_dashboard_key; the hourly check writes it too), and
         once a day the stream's audit. The detector settles in every step since step 4 (_hot)."""
         if not self._live or self._lock.locked():
+            return
+        if self._channels_reset:                 # a meter's channels changed (_refresh_config): start again, names kept
+            self._channels_reset = False
+            await self.async_reset()
             return
         async with self._lock:
             try:

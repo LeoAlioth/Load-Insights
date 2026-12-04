@@ -4697,9 +4697,9 @@ def test_a_meter_that_never_shares_a_step_does_not_set_the_horizon():
     f.meter_lag["Hisa"] = [[1.0, 28.5]] * D.LAG_MIN_SAMPLES
     f.meter_lag["Mansarda"] = [[1.0, 26.7]] * D.LAG_MIN_SAMPLES
     assert f._horizon() == 28.5
-    assert f._declare_lag("Server UPS") == 360.0                    # what a session waits for it, not the grid
+    assert f._declare_lag("Server UPS") == D.EDGE_LAG_REACH_S       # unproven: capped at the reach, not 360 s
     f.meter_lag["Server UPS"] = [[2.0, 70.0]]                         # one step shared: it does take part, at its fallback
-    assert f._horizon() == D.METER_WAIT_CAP_S
+    assert f._horizon() == D.EDGE_LAG_REACH_S                         # was the 300 s cap
 
 
 def test_a_meters_lag_is_learned_from_the_steps_it_shares_with_the_grid():

@@ -8948,7 +8948,10 @@ class Fleet:
         # them, which a lag learned off its own readings' times does not hold
         if rows:
             return _lag_of(r[1] for r in rows) + self._wait_of(name)
-        return 2.0 * self._latency(name) + self._wait_of(name)
+        # unproven: no further than the reach a lag is looked for within - a template meter whose only gaps were
+        # its dropouts (Home's Cistilna naprava, interval 37 s, latency 112 s) read 225 s and held the whole
+        # grid 243 s behind (2026-12-04), as the Server UPS and Kozolec's Bathroom IR Panel did before
+        return min(2.0 * self._latency(name), EDGE_LAG_REACH_S) + self._wait_of(name)
 
     def _learn_lags(self, at: float) -> None:
         """Each meter's lag against the grid, from the steps the two share:
