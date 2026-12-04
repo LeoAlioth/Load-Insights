@@ -8991,9 +8991,18 @@ class Fleet:
         hang under it, the horizon it is read behind them (_wait_of)."""
         rows = _shared(self.meter_lag.get(name) or [])
         # ...and a meter others hang under is read its own horizon behind
-        # them, which a lag learned off its own readings' times does not hold
+        # them, which a lag learned off its own readings' times does not hold.
+        # Each row is re-based on the latency in force now: most of a
+        # declaring lag is the meter's own confirmation wait (latency), which
+        # moves when its interval is measured again. Kozolec's Boiler (one
+        # reading a minute plus one per switch) was read at a 33 s interval
+        # on 11-29 and declared ~100 s late; at 5.09 s since, ~15 s - but the
+        # seven slow rows set its 95th at 99.6 s and Kozolec's horizon at
+        # 123.7 s for weeks (2026-12-04). What a row took beyond its own
+        # latency (a ramp, a wanderer's agreement) is kept.
         if rows:
-            return _lag_of(r[1] for r in rows) + self._wait_of(name)
+            lat = self._latency(name)
+            return _lag_of(r[1] - r[2] + lat if len(r) > 2 else r[1] for r in rows) + self._wait_of(name)
         # unproven: no further than the reach a lag is looked for within - a template meter whose only gaps were
         # its dropouts (Home's Cistilna naprava, interval 37 s, latency 112 s) read 225 s and held the whole
         # grid 243 s behind (2026-12-04), as the Server UPS and Kozolec's Bathroom IR Panel did before
@@ -9036,7 +9045,7 @@ class Fleet:
                     continue
                 rows = self.meter_lag.setdefault(name, [])
                 for g in steps:
-                    best = None
+                    best = best_st = None
                     for c in chans:
                         st = det.phases[c]
                         # its share on this one phase (_leg_gain): a total on
@@ -9051,9 +9060,11 @@ class Fleet:
                             if ((e[1] > 0) == (g[1] > 0) and abs(abs(e[1]) * gain - abs(g[1])) <= tol
                                     and (best is None or abs(e[0] - g[0]) < abs(best[0] - g[0]))
                                     and self._on_phase(name, c, e, ph)):
-                                best = e
+                                best, best_st = e, st
                     if best is not None:
-                        rows.append([round(best[0] - g[0], 2), round((best[5] if len(best) > 5 else best[4]) - g[0], 2)])
+                        # (report lag, declaring lag, the latency it was declared under - see _declare_lag)
+                        rows.append([round(best[0] - g[0], 2), round((best[5] if len(best) > 5 else best[4]) - g[0], 2),
+                                     round(best_st.latency(), 2)])
                 del rows[:-LAG_SAMPLES]
         if not self.reference:
             return                 # the grid is the reference clock: a report lag is against it
@@ -11296,7 +11307,8 @@ class Fleet:
         f.unfiled = timed(d.get("unfiled"))
         f._sub_last = {n: dict(v) for n, v in (d.get("sub_last") or {}).items()}
         f._wait, f._wait_at = float(d.get("wait") or 0.0), d.get("wait_at")
-        f.meter_lag = {n: [list(r) for r in v] for n, v in (d.get("meter_lag") or {}).items()}
+        # rows saved without the latency they were declared under are dropped, relearned (_declare_lag, 2026-12-04)
+        f.meter_lag = {n: [list(r) for r in v if len(r) > 2] for n, v in (d.get("meter_lag") or {}).items()}
         f._lag_from = d.get("lag_from")
         f.volts = {n: {p: _Series(rows) for p, rows in byp.items()} for n, byp in (d.get("volts") or {}).items()}
         # -inf (nothing voted yet) is written as null by the store's JSON; None is "never"

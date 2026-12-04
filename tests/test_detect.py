@@ -4702,6 +4702,24 @@ def test_the_grid_is_read_as_far_behind_as_its_slowest_meter_needs():
     assert f._horizon() == 0.0
 
 
+def test_a_declaring_lag_learned_under_an_older_latency_is_read_at_the_latency_now():
+    """Kozolec's Boiler reports once a minute plus at every switch. Read at a
+    33 s interval on 11-29 it declared ~100 s after the grid; at 5.09 s
+    since, ~15 s. Its seven slow rows set its 95th at 99.6 s and Kozolec's
+    horizon at 123.7 s (2026-12-04). A row keeps what it took beyond the
+    latency it was declared under, and is read at the latency now; rows
+    saved without one are dropped on load and relearned."""
+    f = D.Fleet()
+    f.wait_cap_s = D.METER_WAIT_CAP_S
+    f.subs["Boiler"] = D.Detector()
+    f.subs["Boiler"].phases["a"].interval = 5.0                      # latency 15 s now
+    f.meter_lag["Boiler"] = [[1.0, 16.0, 15.0]] * 18 + [[1.0, 101.0, 99.0]] * 4   # 4 under the old latency
+    assert f._declare_lag("Boiler") == 17.0                           # 2 s beyond its latency, at 15 s
+    f.meter_lag["Boiler"] = [[1.0, 101.0]] * D.LAG_MIN_SAMPLES       # an old store's rows
+    g = D.Fleet.from_dict(f.to_dict())
+    assert not g.meter_lag.get("Boiler")
+
+
 def test_a_meter_that_never_shares_a_step_does_not_set_the_horizon():
     """Home's Server UPS: a 60 s heartbeat that never shows a step the grid
     shows, so no lag can be learned. Its fallback - twice its latency, 360 s
@@ -4738,7 +4756,7 @@ def test_a_meters_lag_is_learned_from_the_steps_it_shares_with_the_grid():
     f.wait_cap_s = D.METER_WAIT_CAP_S
     f._learn_lags(T0 + 600.0 * 30 + D.LAG_REACH_S + 1.0)
     rows = f.meter_lag["Hidrofor"]
-    assert len(rows) == 31 and all(r == [1.5, 12.0] for r in rows[:30]) and rows[30][0] == 2.0, rows[-3:]
+    assert len(rows) == 31 and all(r[:2] == [1.5, 12.0] for r in rows[:30]) and rows[30][0] == 2.0, rows[-3:]
     assert plug.lag == 1.5 and plug.latency() == 30.0              # never under three of its repeat intervals
     assert f._horizon() == 12.0
 
@@ -4769,7 +4787,8 @@ def test_a_meters_lag_is_where_its_shared_steps_pile_up_among_chance():
     assert len(f.meter_lag["Mansarda"]) == 60
     st = m.phases["a"]
     assert st.lag == 3.0 and st.lead == 0.0, (st.lag, st.lead)
-    assert f._horizon() == 8.0
+    # declared 8 s on under a 1.5 s latency; the lag learned here makes it 3 s now (_declare_lag)
+    assert f._horizon() == 8.0 - 1.5 + 3.0
     f.meter_lag["Mansarda"] = [[-55.0 + (k * 7) % 110, 60.0] for k in range(60)]   # all chance
     assert not D._shared(f.meter_lag["Mansarda"]) and f._horizon() == 0.0
 
@@ -6211,7 +6230,7 @@ def test_a_lag_is_learned_only_within_the_reach():
         _declare(plug, (t + 20.0, 880.0, None, t + 10.0, t + 20.0, t + 30.0))     # a late report, 20 s on
     f._learn_lags(T0 + 700.0 * 61 + D.LAG_REACH_S + 1.0)
     rows = f.meter_lag["Plug"]
-    assert len(rows) == 30 and all(r == [20.0, 30.0] for r in rows), rows[:3]
+    assert len(rows) == 30 and all(r[:2] == [20.0, 30.0] for r in rows), rows[:3]
 
 
 def test_a_run_that_settles_to_its_meters_size_is_that_meters():
