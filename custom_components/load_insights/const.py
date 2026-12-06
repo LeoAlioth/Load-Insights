@@ -50,10 +50,14 @@ CONF_PLAN_MINIMUM_FLOOR = "plan_minimum_floor"
 # The minimum SOC held to [0, 100 %, or the target when lower] (planning.capped_minimum);
 # off by default: the raw value, as before (the owner, 2026-11-16, for Dom's 872 %)
 CONF_PLAN_MINIMUM_CAP = "plan_minimum_cap"
+# The target SOC held at least this many points above the minimum (planning.plan_all):
+# the dip must be covered before room is left for the sun (the owner, 2026-12-06)
+CONF_PLAN_TARGET_OFFSET = "plan_target_offset"
 CONF_PLAN_SPREAD = "plan_spread_evenly"               # devices planned with their energy spread evenly
 PLAN_DEFAULTS = {
     CONF_PLAN_DAYS: 5, CONF_PLAN_PRODUCTION_SCALE: 1.0, CONF_PLAN_CONSUMPTION_SCALE: 1.0,
     CONF_PLAN_FULL_SOC: 100, CONF_PLAN_MINIMUM_FLOOR: 10, CONF_PLAN_MINIMUM_CAP: False,
+    CONF_PLAN_TARGET_OFFSET: 5,
 }
 PLAN_SENSORS = ("target", "minimum", "excess")
 # per sensor and side: (full hours, derate %/h)

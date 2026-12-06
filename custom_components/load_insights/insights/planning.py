@@ -7,7 +7,8 @@ template helpers, 2026-10-17):
     S_i   = net_0 + ... + net_i          (kWh; i = 0 is the hour under way)
     w(i)  = max(1 - drop x max(i - full_h, 0), 0)     per side, with its own full_h and drop
 
-    target  = full - max(0, max S) / capacity x 100     room for the strongest stretch
+    target  = full - max(0, max S) / capacity x 100     room for the strongest stretch,
+              held at or above minimum + target_offset (raw_value attribute keeps it unheld)
     minimum = floor + max(0, -min S) / capacity x 100   cover for the weakest
     excess  = each calendar day's peak of S, less the energy the pack still takes to be full
 
@@ -349,7 +350,8 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
     """The three sensors from one set of inputs - what the coordinator and a
     replay both call. ``cfg``: ``days`` (1-7), ``production_scale``,
     ``consumption_scale``, ``floor``, ``minimum_cap`` (optional; on, the minimum is
-    held by ``capped_minimum``) and ``weights[sensor] = (consumption
+    held by ``capped_minimum``), ``target_offset`` (the target is held at
+    least that far above the minimum) and ``weights[sensor] = (consumption
     (full_h, drop), production (full_h, drop))``. -> {sensor: {"value",
     "attributes"}} with None for a sensor whose hours are not all there (the
     caller keeps its last value)."""
@@ -386,4 +388,11 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
         raw = m["value"]
         m["value"], by = capped_minimum(raw, out["target"]["value"] if out["target"] else None)
         m["attributes"].update({"raw_value": raw, "capped_by": by})
+    t = out["target"]
+    if t is not None and m is not None:
+        # The dip comes first: never plan to leave room for the sun below the
+        # minimum plus the offset. The raw value stays in an attribute.
+        raw = t["value"]
+        t["value"] = max(raw, m["value"] + int(cfg.get("target_offset") or 0))
+        t["attributes"].update({"raw_value": raw, "held_by_minimum": t["value"] != raw})
     return out

@@ -212,15 +212,32 @@ def test_plan_all_caps_the_minimum_only_with_the_option_and_says_by_what():
     on = PL.plan_all(NOW, use, day_sun(1.0), 20.0, 50.0, 100.0, {**cfg, "minimum_cap": True})
     assert on["minimum"]["value"] == 100 and on["minimum"]["attributes"]["capped_by"] == "100"
     assert on["minimum"]["attributes"]["raw_value"] == off["minimum"]["value"]
-    assert on["target"] == off["target"] and on["excess"] == off["excess"]
+    assert on["target"]["attributes"]["raw_value"] == off["target"]["attributes"]["raw_value"]
+    assert on["excess"] == off["excess"]
     # a sunny week on a big pack: target 70, the minimum is the floor alone, nothing capped
     sunny = PL.plan_all(NOW, {k: 0.5 for k in KEYS}, day_sun(3.0), 50.0, 50.0, 100.0, {**cfg, "minimum_cap": True})
     assert sunny["target"]["value"] == 70
     assert sunny["minimum"]["value"] == 10 and sunny["minimum"]["attributes"]["capped_by"] is None
     # the sun outruns a small pack: the raw target is below 0, so the minimum is held at 0 by it
     small = PL.plan_all(NOW, {k: 0.2 for k in KEYS}, day_sun(3.0), 20.0, 50.0, 100.0, {**cfg, "minimum_cap": True})
-    assert small["target"]["value"] < 0
+    assert small["target"]["attributes"]["raw_value"] < 0
     assert (small["minimum"]["value"], small["minimum"]["attributes"]["capped_by"]) == (0, "target")
+    assert small["target"]["value"] == 0                             # held at the minimum
+
+
+def test_the_target_is_held_above_the_minimum_by_the_offset():
+    """Kozolec, 2026-12-06: target 11 (a sunny week ahead) under minimum 16 (the night's dip)."""
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10,
+           "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
+    use, sun = {k: 0.2 for k in KEYS}, day_sun(3.0)
+    raw = PL.plan_all(NOW, use, sun, 20.0, 50.0, 100.0, cfg)
+    t, m = raw["target"], raw["minimum"]["value"]
+    assert t["attributes"]["raw_value"] < m and t["value"] == m and t["attributes"]["held_by_minimum"]
+    held = PL.plan_all(NOW, use, sun, 20.0, 50.0, 100.0, {**cfg, "target_offset": 5})
+    assert held["target"]["value"] == m + 5
+    # a target already above the minimum + offset is left alone
+    sunny = PL.plan_all(NOW, {k: 0.5 for k in KEYS}, sun, 50.0, 50.0, 100.0, {**cfg, "target_offset": 5})
+    assert sunny["target"]["value"] == 70 and not sunny["target"]["attributes"]["held_by_minimum"]
 
 def test_the_absorption_rate_is_what_the_full_hours_pull():
     full = [(NOW + timedelta(hours=h), 1.9) for h in range(8)]          # a 1.9 kW element, eight full hours

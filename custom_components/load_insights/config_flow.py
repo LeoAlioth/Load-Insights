@@ -24,6 +24,7 @@ from .const import (
     CONF_PLAN_FULL_SOC_ENTITY,
     CONF_PLAN_MINIMUM_FLOOR,
     CONF_PLAN_MINIMUM_CAP,
+    CONF_PLAN_TARGET_OFFSET,
     CONF_PLAN_PRODUCTION_SCALE,
     CONF_PLAN_SPREAD,
     CONF_SOLAR_CORRECTION,
@@ -402,7 +403,8 @@ def _plan_fields() -> list:
               (CONF_PLAN_PRODUCTION_SCALE, PLAN_DEFAULTS[CONF_PLAN_PRODUCTION_SCALE], _num(0.1, 2, 0.05)),
               (CONF_PLAN_CONSUMPTION_SCALE, PLAN_DEFAULTS[CONF_PLAN_CONSUMPTION_SCALE], _num(0.1, 2, 0.05)),
               (CONF_PLAN_FULL_SOC, PLAN_DEFAULTS[CONF_PLAN_FULL_SOC], _num(50, 100, 1, "%")),
-              (CONF_PLAN_MINIMUM_FLOOR, PLAN_DEFAULTS[CONF_PLAN_MINIMUM_FLOOR], _num(0, 100, 1, "%"))]
+              (CONF_PLAN_MINIMUM_FLOOR, PLAN_DEFAULTS[CONF_PLAN_MINIMUM_FLOOR], _num(0, 100, 1, "%")),
+              (CONF_PLAN_TARGET_OFFSET, PLAN_DEFAULTS[CONF_PLAN_TARGET_OFFSET], _num(0, 50, 1, "%"))]
     for sensor in PLAN_SENSORS:
         full_h, derate = PLAN_WEIGHTS[sensor]
         for side in ("consumption", "production"):
