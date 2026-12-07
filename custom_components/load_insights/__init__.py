@@ -295,3 +295,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await entry.runtime_data.coordinator.async_shutdown()
         await entry.runtime_data.runner.async_stop()
     return ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    from .autonaming import async_remove_dashboard
+    await async_remove_dashboard(hass, entry.entry_id)

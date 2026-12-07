@@ -39,6 +39,18 @@ STORAGE_VERSION = 1
 DEFAULT_PATTERNS = {A.FRIDGE_KIND: "Fridge {n}", A.HEATER_KIND: "Heater {n}"}
 
 
+async def async_remove_dashboard(hass, entry_id: str) -> None:
+    """A deleted entry takes its own entries off the Energy dashboard and drops its store: the next entry
+    does not know it added them, so they would stay there for good (Sean's site, 2026-12-07)."""
+    store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.autoname")
+    added = list((await store.async_load() or {}).get("added") or [])
+    if added:
+        written, _, _ = await A.write_dashboard(await async_get_manager(hass), {}, added, [])
+        if written:
+            _LOGGER.info("Energy dashboard: took off %s", ", ".join(added))
+    await store.async_remove()
+
+
 def _is_fridge_name(name: str) -> bool:
     return appliance_from_name(name) == FRIDGE
 
