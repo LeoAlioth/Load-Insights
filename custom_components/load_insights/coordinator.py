@@ -52,6 +52,7 @@ from .const import (
     CONF_PLAN_FULL_SOC_ENTITY,
     CONF_PLAN_MINIMUM_FLOOR,
     CONF_PLAN_MINIMUM_CAP,
+    CONF_PLAN_TARGET_MARGIN,
     CONF_PLAN_TARGET_OFFSET,
     CONF_PLAN_PRODUCTION_SCALE,
     CONF_PLAN_SPREAD,
@@ -755,6 +756,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
         cfg = {"days": get(CONF_PLAN_DAYS), "production_scale": get(CONF_PLAN_PRODUCTION_SCALE),
                "consumption_scale": get(CONF_PLAN_CONSUMPTION_SCALE), "floor": get(CONF_PLAN_MINIMUM_FLOOR),
                "minimum_cap": bool(get(CONF_PLAN_MINIMUM_CAP)), "target_offset": get(CONF_PLAN_TARGET_OFFSET),
+               "target_margin": get(CONF_PLAN_TARGET_MARGIN),
                "weights": weights}
         fresh = plan_all(now, spread_evenly(use, spread), pv, site.battery_capacity_kwh, soc,
                          full if full is not None else get(CONF_PLAN_FULL_SOC), cfg)

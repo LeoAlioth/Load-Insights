@@ -239,6 +239,18 @@ def test_the_target_is_held_above_the_minimum_by_the_offset():
     sunny = PL.plan_all(NOW, {k: 0.5 for k in KEYS}, sun, 50.0, 50.0, 100.0, {**cfg, "target_offset": 5})
     assert sunny["target"]["value"] == 70 and not sunny["target"]["attributes"]["held_by_minimum"]
 
+
+def test_the_margin_leaves_more_room_and_the_target_stays_within_0_100():
+    """Sean's site, 2026-12-07: the slots follow the target, 10 points below the forecast's room."""
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "target_offset": 5,
+           "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
+    use, sun = {k: 0.5 for k in KEYS}, day_sun(3.0)
+    t = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, {**cfg, "target_margin": 10})["target"]
+    assert t["value"] == 60 and t["attributes"]["margin"] == 10
+    # a dull week: the minimum holds the target far above 100 - it is kept at 100
+    dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, {**cfg, "target_margin": 10})
+    assert dull["target"]["value"] == 100 and dull["minimum"]["value"] > 100
+
 def test_the_absorption_rate_is_what_the_full_hours_pull():
     full = [(NOW + timedelta(hours=h), 1.9) for h in range(8)]          # a 1.9 kW element, eight full hours
     ends = [(NOW + timedelta(hours=100 + h), 0.4) for h in range(4)]    # part hours at the ends of runs
