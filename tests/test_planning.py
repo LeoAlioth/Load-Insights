@@ -203,7 +203,7 @@ def test_the_minimum_cap_holds_it_to_100_or_the_target_and_keeps_the_raw_value()
 
 
 def test_plan_all_caps_the_minimum_only_with_the_option_and_says_by_what():
-    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10,
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "hold_above_minimum": True,
            "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
     use = {k: 2.0 for k in KEYS}                                     # a dull week: 48 kWh a day against little sun
     off = PL.plan_all(NOW, use, day_sun(1.0), 20.0, 50.0, 100.0, cfg)
@@ -227,7 +227,7 @@ def test_plan_all_caps_the_minimum_only_with_the_option_and_says_by_what():
 
 def test_the_target_is_held_above_the_minimum_by_the_offset():
     """Kozolec, 2026-12-06: target 11 (a sunny week ahead) under minimum 16 (the night's dip)."""
-    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10,
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "hold_above_minimum": True,
            "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
     use, sun = {k: 0.2 for k in KEYS}, day_sun(3.0)
     raw = PL.plan_all(NOW, use, sun, 20.0, 50.0, 100.0, cfg)
@@ -242,7 +242,7 @@ def test_the_target_is_held_above_the_minimum_by_the_offset():
 
 def test_the_margin_leaves_more_room_and_the_target_stays_within_0_100():
     """Sean's site, 2026-12-07: the slots follow the target, 10 points below the forecast's room."""
-    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "target_offset": 5,
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "hold_above_minimum": True, "target_offset": 5,
            "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
     use, sun = {k: 0.5 for k in KEYS}, day_sun(3.0)
     t = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, {**cfg, "target_margin": 10})["target"]

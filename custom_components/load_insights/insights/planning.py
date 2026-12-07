@@ -351,8 +351,8 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
     replay both call. ``cfg``: ``days`` (1-7), ``production_scale``,
     ``consumption_scale``, ``floor``, ``minimum_cap`` (optional; on, the minimum is
     held by ``capped_minimum``), ``target_offset`` (the target is held at
-    least that far above the minimum), ``hold_above_minimum`` (default on;
-    off holds the target above the floor instead), ``target_margin`` (points taken off the
+    least that far above the minimum), ``hold_above_minimum`` (default off: the target is held
+    above the floor; on: above the minimum), ``target_margin`` (points taken off the
     target first, more room for the sun; the held target is then kept to 0-100) and ``weights[sensor] = (consumption
     (full_h, drop), production (full_h, drop))``. -> {sensor: {"value",
     "attributes"}} with None for a sensor whose hours are not all there (the
@@ -396,7 +396,7 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
         margin = int(cfg.get("target_margin") or 0)
         t["value"] -= margin
         t["attributes"]["margin"] = margin
-    hold_min = cfg.get("hold_above_minimum", True)
+    hold_min = cfg.get("hold_above_minimum", False)
     base = (m["value"] if m is not None else None) if hold_min else cfg.get("floor")
     if t is not None and base is not None:
         # The dip comes first: never plan to leave room for the sun below the
