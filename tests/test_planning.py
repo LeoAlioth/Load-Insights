@@ -251,6 +251,20 @@ def test_the_margin_leaves_more_room_and_the_target_stays_within_0_100():
     dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, {**cfg, "target_margin": 10})
     assert dull["target"]["value"] == 100 and dull["minimum"]["value"] > 100
 
+
+def test_a_grid_tied_site_holds_the_target_above_the_floor_not_the_minimum():
+    """Sean's site, 2026-12-07: the grid carries the dull week, so the dip must not fill the pack."""
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "target_offset": 5,
+           "target_margin": 10, "hold_above_minimum": False,
+           "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
+    dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, cfg)
+    t = dull["target"]
+    assert dull["minimum"]["value"] > 100 and t["value"] == t["attributes"]["raw_value"] < 100
+    assert t["attributes"]["held_by"] is None and not t["attributes"]["held_by_minimum"]
+    # a sunny week: room for more than the pack - held at floor + offset
+    sunny = PL.plan_all(NOW, {k: 0.2 for k in KEYS}, day_sun(30.0), 10.0, 50.0, 100.0, cfg)["target"]
+    assert sunny["value"] == 15 and sunny["attributes"]["held_by"] == "floor"
+
 def test_the_absorption_rate_is_what_the_full_hours_pull():
     full = [(NOW + timedelta(hours=h), 1.9) for h in range(8)]          # a 1.9 kW element, eight full hours
     ends = [(NOW + timedelta(hours=100 + h), 0.4) for h in range(4)]    # part hours at the ends of runs

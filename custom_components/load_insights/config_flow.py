@@ -23,6 +23,7 @@ from .const import (
     CONF_PLAN_FULL_SOC,
     CONF_PLAN_FULL_SOC_ENTITY,
     CONF_PLAN_MINIMUM_FLOOR,
+    CONF_PLAN_HOLD_ABOVE_MINIMUM,
     CONF_PLAN_MINIMUM_CAP,
     CONF_PLAN_TARGET_MARGIN,
     CONF_PLAN_TARGET_OFFSET,
@@ -419,8 +420,8 @@ def _plan_schema(current: dict, devices: dict) -> dict:
     out = {vol.Optional(k, default=current.get(k, default)): sel for k, default, sel in _plan_fields()}
     out[vol.Optional(CONF_PLAN_FULL_SOC_ENTITY, description={"suggested_value": current.get(CONF_PLAN_FULL_SOC_ENTITY)})] = \
         selector.EntitySelector(selector.EntitySelectorConfig(domain=["number", "input_number"]))
-    out[vol.Optional(CONF_PLAN_MINIMUM_CAP, default=current.get(CONF_PLAN_MINIMUM_CAP, PLAN_DEFAULTS[CONF_PLAN_MINIMUM_CAP]))] = \
-        selector.BooleanSelector()
+    for key in (CONF_PLAN_MINIMUM_CAP, CONF_PLAN_HOLD_ABOVE_MINIMUM):
+        out[vol.Optional(key, default=current.get(key, PLAN_DEFAULTS[key]))] = selector.BooleanSelector()
     if devices:
         out[vol.Optional(CONF_PLAN_SPREAD, description={"suggested_value": [
             e for e in current.get(CONF_PLAN_SPREAD) or [] if e in devices]})] = selector.SelectSelector(
@@ -952,7 +953,7 @@ class LoadInsightsOptionsFlow(SectionedFlowMixin, config_entries.OptionsFlow):
         weights (insights/planning.py). Every other page's options are
         carried over whole."""
         if user_input is not None:
-            own = {k for k, _, _ in _plan_fields()} | {CONF_PLAN_FULL_SOC_ENTITY, CONF_PLAN_SPREAD, CONF_PLAN_MINIMUM_CAP}
+            own = {k for k, _, _ in _plan_fields()} | {CONF_PLAN_FULL_SOC_ENTITY, CONF_PLAN_SPREAD, CONF_PLAN_MINIMUM_CAP, CONF_PLAN_HOLD_ABOVE_MINIMUM}
             keep = {k: v for k, v in self.config_entry.options.items() if k not in own}
             # a 0 is an answer (no derate, no floor), and so is an unticked cap (False == 0); an emptied selector clears
             return self.async_create_entry(data={**keep, **{

@@ -10,6 +10,8 @@
 
 - **Extra room for the sun.** The *Target SOC* now leaves *Extra room for the sun* (SOC planning page, 10 % by default) below the figure the forecast gives, so a sunnier day than forecast still finds room in the pack; the target then stays at least *Target SOC above minimum* above the minimum, and always between 0 and 100 %. The default lowers every site's target by 10 points; set it to 0 for the earlier figure.
 
+- **A grid-tied site keeps room for the sun in a dull week.** The new *Hold the target above the minimum SOC* option (SOC planning page, on by default) says what the target is held above. On, as before: the minimum SOC, so the pack alone gets through the next dull spell - right for an off-grid site. Off: only the floor plus *Target SOC above minimum*, since the grid carries the dull spell; a week of short sun no longer lifts the target to 100 % and fills the pack from the grid. The target's `held_by` attribute says what held it (`minimum`, `floor`, or none).
+
 - **Cap the minimum SOC.** The *Minimum SOC* sensor adds the deepest stretch of the forecast to the floor, and in a dull month that can be several packs deep: on a site with a 20 kWh battery, November's 172 kWh shortfall over five days read 872 %. The new *Cap the minimum SOC* option on the SOC planning page holds it between 0 and 100 %, or the *Target SOC* when that is lower, since the pack must keep that room free for the sun. The sensor's `raw_value` attribute keeps the uncapped figure and `capped_by` says what held it (`100`, `target`, `0`, or none). Off by default, so nothing changes until you turn it on.
 
 ### Fixes

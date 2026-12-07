@@ -594,14 +594,16 @@
                             "plan_minimum_floor": "Minimum SOC floor (%)",
                             "plan_target_offset": "Target SOC above minimum (%)",
                             "plan_target_margin": "Extra room for the sun (%)",
-                            "plan_minimum_cap": "Cap the minimum SOC"
+                            "plan_minimum_cap": "Cap the minimum SOC",
+                            "plan_hold_above_minimum": "Hold the target above the minimum SOC"
                         },
                         "data_description": {
                             "plan_full_soc": "The target counts down from here. Used when no entity below is set or it does not read.",
                             "plan_full_soc_entity": "Optional. A number that holds the full level, for example the SOC limit a load manager uses.",
                             "plan_target_offset": "Points the target SOC is held above the minimum SOC. A sunny forecast can put the room for the sun below the dip the pack must cover; the target then follows the minimum plus this offset. The unheld value stays in the target sensor's raw_value attribute.",
                             "plan_target_margin": "Points taken off the target SOC on top of the room the forecast asks for, so a sunnier day than forecast still fits. The target is then held above the minimum as set above, and never outside 0-100 %.",
-                            "plan_minimum_cap": "Holds the minimum SOC between 0 and 100 %, or the target SOC when that is lower, so a dull spell deeper than the pack does not ask for more than it holds. The uncapped value stays in the sensor's raw_value attribute, and capped_by says what held it. Off: the raw value."
+                            "plan_minimum_cap": "Holds the minimum SOC between 0 and 100 %, or the target SOC when that is lower, so a dull spell deeper than the pack does not ask for more than it holds. The uncapped value stays in the sensor's raw_value attribute, and capped_by says what held it. Off: the raw value.",
+                            "plan_hold_above_minimum": "On: the target SOC is held at least Target SOC above minimum points above the minimum SOC, so the pack alone carries the next dull spell - for an off-grid site. Off: above the floor only, so the sun keeps its room and the grid carries the dull spell - for a grid-tied site. held_by on the target says which held it."
                         }
                     },
                     "target": {

@@ -351,7 +351,8 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
     replay both call. ``cfg``: ``days`` (1-7), ``production_scale``,
     ``consumption_scale``, ``floor``, ``minimum_cap`` (optional; on, the minimum is
     held by ``capped_minimum``), ``target_offset`` (the target is held at
-    least that far above the minimum), ``target_margin`` (points taken off the
+    least that far above the minimum), ``hold_above_minimum`` (default on;
+    off holds the target above the floor instead), ``target_margin`` (points taken off the
     target first, more room for the sun; the held target is then kept to 0-100) and ``weights[sensor] = (consumption
     (full_h, drop), production (full_h, drop))``. -> {sensor: {"value",
     "attributes"}} with None for a sensor whose hours are not all there (the
@@ -395,12 +396,17 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
         margin = int(cfg.get("target_margin") or 0)
         t["value"] -= margin
         t["attributes"]["margin"] = margin
-    if t is not None and m is not None:
+    hold_min = cfg.get("hold_above_minimum", True)
+    base = (m["value"] if m is not None else None) if hold_min else cfg.get("floor")
+    if t is not None and base is not None:
         # The dip comes first: never plan to leave room for the sun below the
-        # minimum plus the offset. The raw value stays in an attribute.
+        # minimum (off-grid) or the floor (grid-tied: the grid carries the dip)
+        # plus the offset. The raw value stays in an attribute.
         raw = t["value"]
-        t["value"] = max(raw, m["value"] + int(cfg.get("target_offset") or 0))
-        t["attributes"].update({"raw_value": raw, "held_by_minimum": t["value"] != raw})
+        t["value"] = max(raw, base + int(cfg.get("target_offset") or 0))
+        held = t["value"] != raw
+        t["attributes"].update({"raw_value": raw, "held_by_minimum": held and hold_min,
+                                "held_by": ("minimum" if hold_min else "floor") if held else None})
     if t is not None:
         # An inverter's SOC slots take 0-100: a dull week's dip can hold it far above
         t["value"] = max(0, min(100, t["value"]))

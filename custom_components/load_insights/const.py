@@ -56,11 +56,14 @@ CONF_PLAN_TARGET_OFFSET = "plan_target_offset"
 # Extra room left for the sun below the target, in points of the pack (the owner, 2026-12-07:
 # the slots of a grid-charging inverter follow the target, so the forecast's own error is covered)
 CONF_PLAN_TARGET_MARGIN = "plan_target_margin"
+# On: the target is held above the minimum SOC (off-grid: the pack alone carries the dip).
+# Off: above the floor only (grid-tied: the grid carries the dip; the owner, 2026-12-07).
+CONF_PLAN_HOLD_ABOVE_MINIMUM = "plan_hold_above_minimum"
 CONF_PLAN_SPREAD = "plan_spread_evenly"               # devices planned with their energy spread evenly
 PLAN_DEFAULTS = {
     CONF_PLAN_DAYS: 5, CONF_PLAN_PRODUCTION_SCALE: 1.0, CONF_PLAN_CONSUMPTION_SCALE: 1.0,
     CONF_PLAN_FULL_SOC: 100, CONF_PLAN_MINIMUM_FLOOR: 10, CONF_PLAN_MINIMUM_CAP: False,
-    CONF_PLAN_TARGET_OFFSET: 5, CONF_PLAN_TARGET_MARGIN: 10,
+    CONF_PLAN_TARGET_OFFSET: 5, CONF_PLAN_TARGET_MARGIN: 10, CONF_PLAN_HOLD_ABOVE_MINIMUM: True,
 }
 PLAN_SENSORS = ("target", "minimum", "excess")
 # per sensor and side: (full hours, derate %/h)

@@ -594,14 +594,16 @@
                             "plan_minimum_floor": "Spodnja meja minimuma (%)",
                             "plan_target_offset": "Ciljni SOC nad minimalnim (%)",
                             "plan_target_margin": "Dodaten prostor za sonce (%)",
-                            "plan_minimum_cap": "Omeji minimalni SOC"
+                            "plan_minimum_cap": "Omeji minimalni SOC",
+                            "plan_hold_above_minimum": "Drži ciljni SOC nad minimalnim"
                         },
                         "data_description": {
                             "plan_full_soc": "Cilj šteje navzdol od tod. Velja, kadar spodnja entiteta ni nastavljena ali ne daje vrednosti.",
                             "plan_full_soc_entity": "Neobvezno. Število z ravnjo polne baterije, na primer meja SOC upravljalca bremen.",
                             "plan_target_offset": "Za koliko točk je ciljni SOC vsaj nad minimalnim SOC. Sončna napoved lahko postavi prostor za sonce pod globino, ki jo mora baterija pokriti; cilj tedaj sledi minimalnemu SOC plus temu odmiku. Neomejena vrednost ostane v atributu raw_value senzorja ciljnega SOC.",
                             "plan_target_margin": "Za koliko točk se ciljni SOC zniža poleg prostora, ki ga zahteva napoved, da se tudi bolj sončen dan od napovedanega ujame v baterijo. Cilj nato ostane nad minimalnim SOC, kot je nastavljeno zgoraj, in nikoli izven 0-100 %.",
-                            "plan_minimum_cap": "Drži minimalni SOC med 0 in 100 % ali ciljnim SOC, kadar je ta nižji, da oblačno obdobje, globlje od baterije, ne zahteva več, kot baterija hrani. Neomejena vrednost ostane v atributu raw_value senzorja, capped_by pa pove, kaj jo je omejilo. Izklopljeno: surova vrednost."
+                            "plan_minimum_cap": "Drži minimalni SOC med 0 in 100 % ali ciljnim SOC, kadar je ta nižji, da oblačno obdobje, globlje od baterije, ne zahteva več, kot baterija hrani. Neomejena vrednost ostane v atributu raw_value senzorja, capped_by pa pove, kaj jo je omejilo. Izklopljeno: surova vrednost.",
+                            "plan_hold_above_minimum": "Vklopljeno: ciljni SOC ostane vsaj za Ciljni SOC nad minimalnim nad minimalnim SOC, da baterija sama prenese naslednje oblačno obdobje - za otočni sistem. Izklopljeno: samo nad spodnjo mejo, da sonce obdrži prostor, oblačno obdobje pa pokrije omrežje - za sistem, priklopljen na omrežje. Atribut held_by ciljnega SOC pove, kaj ga je zadržalo."
                         }
                     },
                     "target": {
