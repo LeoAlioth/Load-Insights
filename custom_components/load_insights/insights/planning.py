@@ -12,9 +12,9 @@ template helpers, 2026-10-17):
     minimum = floor + max(0, -min S) / capacity x 100   cover for the weakest
     excess  = each calendar day's peak of S, less the energy the pack still takes to be full
 
-The values are RAW: negative is allowed, the consumer clamps - except the
-minimum when its cap is on (``capped_minimum``), which keeps the raw value in
-an attribute. A reading is
+``plan_all`` publishes the target and the minimum as percentages held to
+0-100 (the minimum by ``capped_minimum`` when its cap is on); the raw values stay
+in a ``raw_value`` attribute. The functions above it stay raw. A reading is
 None when any hour it needs is missing, and the caller keeps its last value
 (the helpers did the same after 2026-10-16: a half-rolled forecast must not
 move the target).
@@ -390,6 +390,11 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
         raw = m["value"]
         m["value"], by = capped_minimum(raw, out["target"]["value"] if out["target"] else None)
         m["attributes"].update({"raw_value": raw, "capped_by": by})
+    elif m is not None:
+        # a battery percentage: a dull week's dip asks for more than the pack holds (Sean's site read
+        # 583 %); the raw value stays in an attribute, like the target's
+        m["attributes"]["raw_value"] = m["value"]
+        m["value"] = max(0, min(100, m["value"]))
     t = out["target"]
     if t is not None:
         # The margin: more room for the sun than the forecast alone asks for.

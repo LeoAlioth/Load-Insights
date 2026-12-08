@@ -207,11 +207,11 @@ def test_plan_all_caps_the_minimum_only_with_the_option_and_says_by_what():
            "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
     use = {k: 2.0 for k in KEYS}                                     # a dull week: 48 kWh a day against little sun
     off = PL.plan_all(NOW, use, day_sun(1.0), 20.0, 50.0, 100.0, cfg)
-    assert off["minimum"]["value"] > 100                             # raw, as today
-    assert "raw_value" not in off["minimum"]["attributes"]
+    assert off["minimum"]["value"] == 100                            # a percentage, held to 0-100
+    assert off["minimum"]["attributes"]["raw_value"] > 100           # the raw dip kept beside it
     on = PL.plan_all(NOW, use, day_sun(1.0), 20.0, 50.0, 100.0, {**cfg, "minimum_cap": True})
     assert on["minimum"]["value"] == 100 and on["minimum"]["attributes"]["capped_by"] == "100"
-    assert on["minimum"]["attributes"]["raw_value"] == off["minimum"]["value"]
+    assert on["minimum"]["attributes"]["raw_value"] == off["minimum"]["attributes"]["raw_value"]
     assert on["target"]["attributes"]["raw_value"] == off["target"]["attributes"]["raw_value"]
     assert on["excess"] == off["excess"]
     # a sunny week on a big pack: target 70, the minimum is the floor alone, nothing capped
@@ -249,7 +249,7 @@ def test_the_margin_leaves_more_room_and_the_target_stays_within_0_100():
     assert t["value"] == 60 and t["attributes"]["margin"] == 10
     # a dull week: the minimum holds the target far above 100 - it is kept at 100
     dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, {**cfg, "target_margin": 10})
-    assert dull["target"]["value"] == 100 and dull["minimum"]["value"] > 100
+    assert dull["target"]["value"] == 100 and dull["minimum"]["attributes"]["raw_value"] > 100
 
 
 def test_a_grid_tied_site_holds_the_target_above_the_floor_not_the_minimum():
@@ -259,7 +259,8 @@ def test_a_grid_tied_site_holds_the_target_above_the_floor_not_the_minimum():
            "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
     dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, cfg)
     t = dull["target"]
-    assert dull["minimum"]["value"] > 100 and t["value"] == t["attributes"]["raw_value"] < 100
+    assert dull["minimum"]["value"] == 100 and dull["minimum"]["attributes"]["raw_value"] > 100
+    assert t["value"] == t["attributes"]["raw_value"] < 100
     assert t["attributes"]["held_by"] is None and not t["attributes"]["held_by_minimum"]
     # a sunny week: room for more than the pack - held at floor + offset
     sunny = PL.plan_all(NOW, {k: 0.2 for k in KEYS}, day_sun(30.0), 10.0, 50.0, 100.0, cfg)["target"]
