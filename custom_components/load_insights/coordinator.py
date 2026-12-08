@@ -459,7 +459,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
         # battery, the raw sun stays for the rooms, the sun window and the base consumption
         pv, pv_raw = solar.hourly_kwh, solar.raw_kwh
         solar_dashboard = await self._freeze_solar(solar, floor_hour(now).timestamp())
-        soc = _read_number(self.hass, site.battery_soc)
+        soc = _battery_soc(self.hass, site, soc_history)
         # Where the pack sits decides which conversions its energy pays for.
         # Only an EXPLICIT setting is used: the layout detection auto-derives
         # from the load reading, which at home is a house-consumption template
@@ -1325,6 +1325,18 @@ def _read_number(hass, entity_ids) -> Optional[float]:
         except (TypeError, ValueError):
             continue
     return None
+
+
+def _battery_soc(hass, site, soc_history) -> Optional[float]:
+    """The battery SOC now: the live sensor, else the last recorded hourly mean.
+
+    The refresh at startup can run before the inverter's integration has loaded its SOC sensor
+    (Sean's site, 2026-12-08: 4 s after setup), and that refresh then planned the whole first hour
+    without the battery and raised battery_not_modelled."""
+    soc = _read_number(hass, site.battery_soc)
+    if soc is None and soc_history:
+        soc = soc_history[-1][1]
+    return soc
 
 
 def _to_c(value, unit) -> float:
