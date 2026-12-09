@@ -3062,6 +3062,39 @@ def test_a_name_a_reset_gave_back_is_carried_as_what_it_matched_not_as_the_pair(
     assert sorted(o["power"]["a"] for o in det.name_descriptors()) == [2600.0, 3010.0]
 
 
+def test_a_join_is_judged_against_the_signatures_head_so_a_chain_cannot_walk_off():
+    """Home's 3192, 2026-12-08: each join compared the candidate with one member, 1.25x a step, so a 50 W fridge's
+    signature took 62, 78, 98 W ... pairs until it held a 120 W cycler. The head (its oldest pair) decides."""
+    det = D.Detector()
+    det.pairs = [_pair(1, 50.0, count=20, signature=1), _pair(2, 62.0, count=5, signature=2),
+                 _pair(3, 78.0, count=5, signature=3), _pair(4, 96.0, count=5, signature=4)]
+    p = det.pairs
+    det._join(p[0], p[1])           # 62 against 50: alike
+    det._join(p[1], p[2])           # 78 against 62 - and against the head, 50
+    det._join(p[2], p[3])
+    assert [x.signature for x in p] == [1, 1, 3, 3]     # 78 is not 50's; 96 still joins 78 (its own head)
+
+
+def test_a_waiting_name_goes_back_only_where_the_signatures_head_is_alike():
+    """Home, 2026-12-08: the fridge's 43.5 W waiting entry matched one pair of signature 3192 and the whole signature -
+    its head a 110 W cycler - took the name back the pass after it was cleared. The head (its oldest pair) decides."""
+    fridge = {"name": "Hladilnik", "phases": "c", "power": {"c": 45.0}, "duration_s": 900.0, "pf": None}
+    det = D.Detector()
+    det.carry_names([dict(fridge)])
+    small = _pair(5, 46.0, 900.0, count=4, phases="c", signature=9, first_seen=50.0)
+    head = _pair(6, 115.0, 1100.0, count=40, phases="c", signature=9)
+    det.pairs = [small, head]
+    det._reclaim_all(5.0)
+    assert (small.name, head.name) == (None, None)
+    # in a signature of its own the small pair is the head: the name goes back
+    det = D.Detector()
+    det.carry_names([dict(fridge)])
+    small = _pair(5, 46.0, 900.0, count=4, phases="c", signature=9, first_seen=50.0)
+    det.pairs = [small]
+    det._reclaim_all(5.0)
+    assert small.name == "Hladilnik"
+
+
 def test_a_reset_on_a_reset_keeps_the_names_still_waiting():
     """Home, 2026-09-29: a second reset fifteen minutes after the first
     dropped the mat, the kiln and the washer - none had run in between, so
@@ -3937,6 +3970,28 @@ def test_two_signatures_named_alike_stay_two_signatures_one_family():
     det._assign_signatures()
     assert det.pairs[0].signature != det.pairs[1].signature
     assert det.names() == {"Fridge": [1, 2]}
+
+
+def test_a_stored_library_keeps_its_signatures_on_loading():
+    """A restart is only a pause (2026-12-09): pairs that already carry a signature come back in it. Loading once
+    ran the signature joins again on every load - a join pass the running detector gets only at its daily
+    rewrite - and moved pairs between signatures on every restart (Home, 77 sessions with the head dials on)."""
+    det = D.Detector()
+    det.phases["a"] = D.PhaseState()
+    for i in (1, 2):
+        det.pairs.append(_pair(i, 120.0, dur=600.0, count=20))
+        det.pair_home[str(-(i * D.PAIR_ID_BASE + 10 + i))] = {i: 20.0}
+    det.pair_home[str(-(1 * D.PAIR_ID_BASE + 11))][2] = 30.0        # pair 2's runs come from pair 1's device too
+    for x in det.pairs:
+        x.signature = det._new_signature()
+    stored = det.to_dict()
+    back = D.Detector.from_dict(json.loads(json.dumps(stored)))
+    assert [x.signature for x in back.pairs] == [x.signature for x in det.pairs]
+    # the same library stored before signatures is joined on loading, so the test above is not vacuous
+    for x in stored["signatures"]:
+        x.pop("family", None)
+    fresh = D.Detector.from_dict(json.loads(json.dumps(stored)))
+    assert len({x.signature for x in fresh.pairs}) == 1
 
 
 def _kiln_pulsing_fast(c_lag_s):

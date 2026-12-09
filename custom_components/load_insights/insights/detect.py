@@ -868,6 +868,13 @@ JOIN_OVERLAP_MAX = 1
 # on purpose and may hold two loads' starts, a fall group is the narrow one (the owner, 2026-12-02: about twice).
 # A count of a measured spread, not watts.
 JOIN_RISE_RANGES = 2.0
+# A signature's head is its oldest pair (first_seen, then id: a restart cannot flip it, a run count can). Every
+# join (device, shared stops, shared starts - all go through _join) takes a signature in only when its head and the
+# pair that asked are _loosely_alike to the keeping signature's head, and a waiting name goes back only onto a
+# signature whose head is alike to the entry (2026-12-09, Hladilnik Hiša spreading, the owner's design): the
+# pairwise test alone drifted 50 -> 62 -> 78 -> ... W one 1.25 step at a time, and the device join had none.
+def _age(p):
+    return (p.first_seen, p.id)
 # The daily repair's hints that a signature is two loads (_hint_split; spec
 # docs/specs/2026-10-26-pair-signatures.md section 11): its runs' lengths
 # fall in two modes at least MATCH_DURATION_FACTOR apart AND the rarer mode
@@ -7207,12 +7214,14 @@ class Detector:
 
     def _assign_signatures(self) -> None:
         """Give every pair a signature: one of its own, joined with those of its start cluster that are
-        otherwise alike (_join_signatures). What a library stored before signatures gets on load."""
+        otherwise alike (_join_signatures). What a library stored before signatures gets on load. A library
+        whose pairs all carry one is left as stored: joining again on every load was a join pass the running
+        detector gets only at its daily rewrite, so a restart moved pairs between signatures (2026-12-09)."""
         fresh = [x for x in self.pairs if not x.signature]
         for x in fresh:
             x.signature = self._new_signature()
-        if self.pairs:
-            self._join_signatures()          # also for a library that has signatures: the shared-group joins are new
+        if fresh:
+            self._join_signatures()
 
     def _join_signatures(self) -> None:
         """One signature per device and phase set: the pairs a setting's values split one load into. A name never
@@ -7351,6 +7360,11 @@ class Detector:
         fa, fb = self.signature_of(keep), self.signature_of(other)
         if len({m.name for m in fa + fb if m.name}) > 1:
             return False
+        # alike to the keeping signature's head, not to one member: a chain of 1.25 steps never walks off
+        head = min(fa, key=_age)
+        for x in (other, min(fb, key=_age)):
+            if not self._loosely_alike(head, x):
+                return False
         apart = {m.id: {self._current(x) for x in m.apart} for m in fa + fb}    # once per member, not per pair of them
         for a in fa:
             for b in fb:
@@ -8007,7 +8021,11 @@ class Detector:
             return
         for i, orphan in enumerate(self.orphan_names):
             if described[i].phases == pair.phases and self._placed_for(orphan, pair) and described[i].alike(pair, noise_w):
-                for m in self.signature_of(pair):
+                sig = self.signature_of(pair)
+                head = min(sig, key=_age)
+                if head is not pair and not described[i].alike(head, noise_w):
+                    continue    # one member like the name, the signature it sits in not: Home's 3192, 2026-12-08
+                for m in sig:
                     m.name, m.name_from = orphan.get("name"), dict(orphan)
                     self._touch(m.id)
                 self.orphan_names.pop(i)
