@@ -186,7 +186,8 @@ def daylight(clear: Dict[float, float], now_key: float) -> Tuple[list, list]:
         before.append(h)
         h -= 3600
     after, h = [], now_key
-    while h < now_key + 24 * 3600 and not (after and clear.get(h, 0.0) <= 0):
+    # the hour after sunset still has today's span behind it: no coming span then
+    while h < now_key + 24 * 3600 and not ((after or before) and clear.get(h, 0.0) <= 0):
         if clear.get(h, 0.0) > 0:
             after.append(h)
         h += 3600

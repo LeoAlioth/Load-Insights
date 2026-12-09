@@ -333,5 +333,16 @@ def test_the_ceiling_cuts_the_day_but_never_below_the_uncorrected_rest():
     assert day < high.ceiling_kwh and abs(high.hourly_kwh[NOW] - 2 * raw[NOW]) < 1e-9
 
 
+def test_the_hour_after_sunset_counts_only_todays_daylight():
+    # live 12-04..12-07: ceiling_kwh doubled for the one pass at 16:00, today's span plus tomorrow's
+    i = next(i for i in range(12, 24) if clear(H[i - 1]) > 0 and clear(H[i]) <= 0)
+    cl = {H[j]: clear(H[j]) for j in range(48)}
+    before, after = S.daylight(cl, H[i])
+    assert after == [] and before and min(before) > H[0], (before, after)
+    raw = {H[j]: 5 * clear(H[j]) for j in range(48)}
+    c = S.correct([S.Array(36, 174, raw)], weather(48, depth=0.0), history(10), set(), H[i], lat=LAT, lon=LON)
+    assert abs(c.ceiling_kwh - 10 * sum(clear(H[j]) for j in range(24))) < 1e-6, c.ceiling_kwh
+
+
 if __name__ == "__main__":
     run_main(globals())
