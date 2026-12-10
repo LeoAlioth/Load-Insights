@@ -3062,31 +3062,46 @@ def test_a_name_a_reset_gave_back_is_carried_as_what_it_matched_not_as_the_pair(
     assert sorted(o["power"]["a"] for o in det.name_descriptors()) == [2600.0, 3010.0]
 
 
-def test_a_join_is_judged_against_the_signatures_head_so_a_chain_cannot_walk_off():
+def test_a_join_is_judged_against_the_signature_as_a_whole_so_a_chain_cannot_walk_off():
     """Home's 3192, 2026-12-08: each join compared the candidate with one member, 1.25x a step, so a 50 W fridge's
-    signature took 62, 78, 98 W ... pairs until it held a 120 W cycler. The head (its oldest pair) decides."""
+    signature took 62, 78, 98 W ... pairs until it held a 120 W cycler. The signature as a whole decides (the owner,
+    2026-12-10): 50 W (20 runs) and 62 W average ~52 W, so 78 W is 1.5x and stays out."""
     det = D.Detector()
     det.pairs = [_pair(1, 50.0, count=20, signature=1), _pair(2, 62.0, count=5, signature=2),
                  _pair(3, 78.0, count=5, signature=3), _pair(4, 96.0, count=5, signature=4)]
     p = det.pairs
     det._join(p[0], p[1])           # 62 against 50: alike
-    det._join(p[1], p[2])           # 78 against 62 - and against the head, 50
+    det._join(p[1], p[2])           # 78 against the signature's ~52 W
     det._join(p[2], p[3])
-    assert [x.signature for x in p] == [1, 1, 3, 3]     # 78 is not 50's; 96 still joins 78 (its own head)
+    assert [x.signature for x in p] == [1, 1, 3, 3]     # 78 is not the fridge's; 96 still joins 78 (a signature alone)
 
 
-def test_a_waiting_name_goes_back_only_where_the_signatures_head_is_alike():
-    """Home, 2026-12-08: the fridge's 43.5 W waiting entry matched one pair of signature 3192 and the whole signature -
-    its head a 110 W cycler - took the name back the pass after it was cleared. The head (its oldest pair) decides."""
-    fridge = {"name": "Hladilnik", "phases": "c", "power": {"c": 45.0}, "duration_s": 900.0, "pf": None}
+def test_a_pair_that_ran_beside_any_member_of_a_signature_is_another_device():
+    """One device never runs twice at once: a newcomer that overlapped a member - not the oldest - is kept out, where
+    the oldest-pair head rule (250b440) asked that one pair only."""
     det = D.Detector()
-    det.carry_names([dict(fridge)])
-    small = _pair(5, 46.0, 900.0, count=4, phases="c", signature=9, first_seen=50.0)
-    head = _pair(6, 115.0, 1100.0, count=40, phases="c", signature=9)
-    det.pairs = [small, head]
-    det._reclaim_all(5.0)
-    assert (small.name, head.name) == (None, None)
-    # in a signature of its own the small pair is the head: the name goes back
+    old = _pair(1, 50.0, count=20, signature=1, runs=[(0.0, 100.0)])
+    twin = _pair(2, 52.0, count=10, signature=1, runs=[(1000.0, 1100.0), (2000.0, 2100.0)])
+    new = _pair(3, 51.0, count=5, signature=3, runs=[(1050.0, 1150.0), (2050.0, 2150.0)])
+    det.pairs = [old, twin, new]
+    det._join(old, new)
+    assert new.signature == 3
+
+
+def test_a_waiting_name_goes_back_only_where_the_signature_as_a_whole_is_alike():
+    """Home, 2026-12-08: the fridge's 43.5 W waiting entry matched one pair of signature 3192 and the whole signature -
+    mostly a 110 W cycler - took the name back the pass after it was cleared. The signature as a whole decides, even
+    when the small pair is its oldest (the oldest-pair rule named it)."""
+    fridge = {"name": "Hladilnik", "phases": "c", "power": {"c": 45.0}, "duration_s": 900.0, "pf": None}
+    for small_first in (0.0, 50.0):
+        det = D.Detector()
+        det.carry_names([dict(fridge)])
+        small = _pair(5, 46.0, 900.0, count=4, phases="c", signature=9, first_seen=small_first)
+        big = _pair(6, 115.0, 1100.0, count=40, phases="c", signature=9, first_seen=25.0)
+        det.pairs = [small, big]
+        det._reclaim_all(5.0)
+        assert (small.name, big.name) == (None, None), small_first
+    # in a signature of its own the small pair is the whole: the name goes back
     det = D.Detector()
     det.carry_names([dict(fridge)])
     small = _pair(5, 46.0, 900.0, count=4, phases="c", signature=9, first_seen=50.0)

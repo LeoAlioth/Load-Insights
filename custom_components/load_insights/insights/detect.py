@@ -868,13 +868,12 @@ JOIN_OVERLAP_MAX = 1
 # on purpose and may hold two loads' starts, a fall group is the narrow one (the owner, 2026-12-02: about twice).
 # A count of a measured spread, not watts.
 JOIN_RISE_RANGES = 2.0
-# A signature's head is its oldest pair (first_seen, then id: a restart cannot flip it, a run count can). Every
-# join (device, shared stops, shared starts - all go through _join) takes a signature in only when its head and the
-# pair that asked are _loosely_alike to the keeping signature's head, and a waiting name goes back only onto a
-# signature whose head is alike to the entry (2026-12-09, Hladilnik Hiša spreading, the owner's design): the
-# pairwise test alone drifted 50 -> 62 -> 78 -> ... W one 1.25 step at a time, and the device join had none.
-def _age(p):
-    return (p.first_seen, p.id)
+# Every join (device, shared stops, shared starts - all go through _join) compares the two signatures as wholes
+# (_centroid: their pairs' figures weighted by runs) and keeps them apart when any pair of one ran at once with any
+# pair of the other more than JOIN_OVERLAP_MAX times; a waiting name goes back only onto a signature alike to the
+# entry as a whole (the owner, 2026-12-10; Hladilnik Hiša spreading): the pairwise test alone drifted 50 -> 62 ->
+# 78 -> ... W one 1.25 step at a time, and the device join had none. The oldest pair standing for the signature
+# (250b440, 2026-12-09) benched even and was dropped for this.
 # The daily repair's hints that a signature is two loads (_hint_split; spec
 # docs/specs/2026-10-26-pair-signatures.md section 11): its runs' lengths
 # fall in two modes at least MATCH_DURATION_FACTOR apart AND the rarer mode
@@ -7360,11 +7359,12 @@ class Detector:
         fa, fb = self.signature_of(keep), self.signature_of(other)
         if len({m.name for m in fa + fb if m.name}) > 1:
             return False
-        # alike to the keeping signature's head, not to one member: a chain of 1.25 steps never walks off
-        head = min(fa, key=_age)
-        for x in (other, min(fb, key=_age)):
-            if not self._loosely_alike(head, x):
-                return False
+        # the signatures as wholes, not one member each, so a chain of 1.25 steps never walks off; and never two
+        # devices - a pair that ran at once with any pair of the other
+        if not self._loosely_alike(self._centroid(fa), self._centroid(fb)):
+            return False
+        if any(self._overlaps(a, b) > JOIN_OVERLAP_MAX for a in fa for b in fb):
+            return False
         apart = {m.id: {self._current(x) for x in m.apart} for m in fa + fb}    # once per member, not per pair of them
         for a in fa:
             for b in fb:
@@ -7372,6 +7372,26 @@ class Detector:
                     return False
         self._merge_signature(other.signature, keep.signature)
         return True
+
+    @staticmethod
+    def _centroid(members: List["Pair"]) -> "Pair":
+        """A signature as one pair (_join, _reclaim): its pairs' power, power factor, spreads and length
+        (geometric) weighted by their runs, so no one member stands for it and a run more or less moves it only a
+        little. It carries no run windows: the overlap rule is asked of every member apart."""
+        if len(members) == 1:
+            return members[0]
+        wt = [max(m.count, 1) for m in members]
+        n = float(sum(wt))
+        phases = members[0].phases
+        power = {ph: sum(w * m.power.get(ph, 0.0) for w, m in zip(wt, members)) / n for ph in phases}
+        with_pf = [(w, m) for w, m in zip(wt, members) if m.pf is not None]
+        npf = float(sum(w for w, _ in with_pf))
+        pf = sum(w * m.pf for w, m in with_pf) / npf if with_pf else None
+        pf_mad = sum(w * m.pf_mad for w, m in with_pf) / npf if with_pf else 0.0
+        dur = math.exp(sum(w * math.log(max(m.duration_s, 1.0)) for w, m in zip(wt, members)) / n)
+        return Pair(id=-1, phases=phases, power=power, duration_s=dur, pf=pf, count=int(n),
+                    first_seen=min(m.first_seen for m in members), last_seen=max(m.last_seen for m in members),
+                    power_mad=sum(w * m.power_mad for w, m in zip(wt, members)) / n, pf_mad=pf_mad)
 
     def _merge_signature(self, gone: int, keep: int) -> None:
         """Every member of signature ``gone`` is ``keep``'s now, with the name and what it has seen of the values."""
@@ -8022,8 +8042,7 @@ class Detector:
         for i, orphan in enumerate(self.orphan_names):
             if described[i].phases == pair.phases and self._placed_for(orphan, pair) and described[i].alike(pair, noise_w):
                 sig = self.signature_of(pair)
-                head = min(sig, key=_age)
-                if head is not pair and not described[i].alike(head, noise_w):
+                if len(sig) > 1 and not described[i].alike(self._centroid(sig), noise_w):
                     continue    # one member like the name, the signature it sits in not: Home's 3192, 2026-12-08
                 for m in sig:
                     m.name, m.name_from = orphan.get("name"), dict(orphan)
