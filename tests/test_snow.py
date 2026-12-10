@@ -32,11 +32,13 @@ def test_light_snowfall_does_not_cover():
     assert c[H[0]] == 0.0 and c[H[1]] == 0.0, c
 
 
-def test_slides_at_pvlib_rate_when_warm_enough():
-    w = weather(12, {0: 2.0}, temp=[-5.0] + [2.0] * 11, poa=[0.0] + [300.0] * 11)
-    c = S.cover_series(w, 30, H[:12])
-    assert abs(c[H[1]] - (1 - 0.197 * 0.5)) < 1e-9, c[H[1]]
-    assert c[H[11]] == 0.0, c[H[11]]
+def test_slides_at_marion_rate_when_warm_enough():
+    slide = S.SLIDING_COEFFICIENT * 0.5
+    n = math.ceil(1 / slide) + 2
+    w = weather(n, {0: 2.0}, temp=[-5.0] + [2.0] * (n - 1), poa=[0.0] + [300.0] * (n - 1))
+    c = S.cover_series(w, 30, H[:n])
+    assert abs(c[H[1]] - (1 - slide)) < 1e-9, c[H[1]]
+    assert c[H[n - 1]] == 0.0, c[H[n - 1]]
 
 
 def test_clearing_speeds_up_once_part_of_the_panel_is_bare():
@@ -52,18 +54,25 @@ def test_more_bare_clears_faster_in_the_same_sun():
     assert drop[0.7] > drop[0.95] + 0.1, drop
 
 
-def test_fully_covered_panels_start_at_the_pvlib_rate_even_in_strong_sun():
+def test_fully_covered_panels_start_at_the_marion_rate_even_in_strong_sun():
     # nothing bare yet: only Marion's slide can open the first gap
     w = weather(1, temp=-4.0, poa=650.0)
     c = S.cover_series(w, 36, H[:1], start_cover=1.0)
-    assert abs(c[H[0]] - (1 - 0.197 * math.sin(math.radians(36)))) < 1e-9, c
+    assert abs(c[H[0]] - (1 - S.SLIDING_COEFFICIENT * math.sin(math.radians(36)))) < 1e-9, c
 
 
-def test_weak_sun_keeps_the_pvlib_rate():
+def test_weak_sun_keeps_the_marion_rate():
     # 28 Nov - 1 Dec: ~250-310 W/m2 at -1 to -6 C, the panels stayed covered for days
     w = weather(2, temp=[-1.5, -1.5], poa=[310.0, 310.0])
     c = S.cover_series(w, 36, H[:2], start_cover=1.0)
-    assert abs(c[H[0]] - (1 - 0.197 * math.sin(math.radians(36)))) < 1e-9, c
+    assert abs(c[H[0]] - (1 - S.SLIDING_COEFFICIENT * math.sin(math.radians(36)))) < 1e-9, c
+
+
+def test_home_snow_stays_through_a_weak_sun_day():
+    # Home 4 Dec: cover ~0.88 at dawn, GTI <= ~375 W/m2 at -3..-1 C; production implied cover 0.64-0.89 all day
+    w = weather(8, temp=-1.5, poa=[205.0, 374.0, 343.0, 371.0, 234.0, 249.0, 164.0, 64.0])
+    c = S.cover_series(w, 30, H[:8], start_cover=0.88)
+    assert c[H[7]] > 0.75, c
 
 
 def test_no_slide_when_cold_and_dark():

@@ -16,7 +16,12 @@ from typing import Dict, Optional, Sequence, Set, Tuple
 
 SNOWFALL_THRESHOLD_CM = 1.0
 DEPTH_THRESHOLD_M = 0.01
-SLIDING_COEFFICIENT = 0.197  # pvlib default; learning it per site is a follow-up
+# Marion's slide per hour (x sin(tilt)). pvlib's default 0.197 cleared Home's panels ~5x too fast: 13 cm on
+# 26 Nov stayed at 0 W through 3 Dec at 600-670 W/m2, and on 4 Dec production implied cover 0.64-0.89 all
+# day where 0.197 slid it 0.88 -> 0.19. Swept on Home 4 Dec and Kozolec 25 Nov - 3 Dec (data/snow/,
+# replay_home.py / koz_sweep.py): 0.02 the only value passing every Home view, Kozolec's summed error
+# 119.1 -> 113.9 kWh, its 2 Dec replay unchanged (the owner, 2026-12-10). Learning it per site is a follow-up.
+SLIDING_COEFFICIENT = 0.02
 SLIDE_M = -80.0  # W/m2/C, Marion's sliding condition
 # Clearing feeds on itself: bare cells take in the sun, warm the panel and loosen the snow left on it
 # from below. The bare share x grows logistically, logit(x) rising by GROWTH x (poa - SUN_FLOOR) per
