@@ -16,9 +16,11 @@ from homeassistant.core import callback
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er, floor_registry as fr, selector
 
 from .const import (
-    CONF_FORECAST_EXCLUDE,
     CONF_HEAT_DEVICES,
     CONF_PLAN_CONSUMPTION_SCALE,
+    CONF_PLAN_EXCLUDE_MAX,
+    CONF_PLAN_EXCLUDE_MIN,
+    CONF_PLAN_EXPORT_LIMIT,
     CONF_PLAN_DAYS,
     CONF_PLAN_FULL_SOC,
     CONF_PLAN_FULL_SOC_ENTITY,
@@ -364,14 +366,11 @@ def _single_weather_entity(hass) -> str | None:
 
 # What the inputs page (and the first form) owns.
 _INPUT_KEYS = (CONF_WEATHER_ENTITY, CONF_OUTDOOR_TEMPERATURE_ENTITY, CONF_CALENDAR_ENTITIES,
-               CONF_INPUT_ENTITIES, CONF_BATTERY_CAPACITY_ENTITY, CONF_FORECAST_EXCLUDE)
+               CONF_INPUT_ENTITIES, CONF_BATTERY_CAPACITY_ENTITY)
 
 
-def _inputs_schema(defaults: dict, devices: Optional[dict] = None) -> dict:
-    """``devices`` (statistic id -> label) adds the pick of loads to leave out
-    of the consumption forecast - only on the options page, where the
-    dashboard's devices are at hand."""
-    out = {
+def _inputs_schema(defaults: dict) -> dict:
+    return {
         vol.Optional(CONF_WEATHER_ENTITY, description={"suggested_value": defaults.get(CONF_WEATHER_ENTITY)}):
             selector.EntitySelector(selector.EntitySelectorConfig(domain="weather")),
         **_entity(CONF_OUTDOOR_TEMPERATURE_ENTITY, defaults, "temperature"),
@@ -381,13 +380,6 @@ def _inputs_schema(defaults: dict, devices: Optional[dict] = None) -> dict:
             selector.EntitySelector(selector.EntitySelectorConfig(multiple=True)),
         **_entity(CONF_BATTERY_CAPACITY_ENTITY, defaults, "energy_storage"),
     }
-    if devices:
-        out[vol.Optional(CONF_FORECAST_EXCLUDE, description={"suggested_value": [
-            e for e in defaults.get(CONF_FORECAST_EXCLUDE) or [] if e in devices]})] = selector.SelectSelector(
-            selector.SelectSelectorConfig(
-                options=[selector.SelectOptionDict(value=k, label=v) for k, v in devices.items()],
-                multiple=True, mode=selector.SelectSelectorMode.DROPDOWN))
-    return out
 
 
 def _num(minimum: float, maximum: float, step: float, unit: Optional[str] = None):
@@ -407,7 +399,8 @@ def _plan_fields() -> list:
               (CONF_PLAN_FULL_SOC, PLAN_DEFAULTS[CONF_PLAN_FULL_SOC], _num(50, 100, 1, "%")),
               (CONF_PLAN_MINIMUM_FLOOR, PLAN_DEFAULTS[CONF_PLAN_MINIMUM_FLOOR], _num(0, 100, 1, "%")),
               (CONF_PLAN_TARGET_OFFSET, PLAN_DEFAULTS[CONF_PLAN_TARGET_OFFSET], _num(0, 50, 1, "%")),
-              (CONF_PLAN_TARGET_MARGIN, PLAN_DEFAULTS[CONF_PLAN_TARGET_MARGIN], _num(0, 50, 1, "%"))]
+              (CONF_PLAN_TARGET_MARGIN, PLAN_DEFAULTS[CONF_PLAN_TARGET_MARGIN], _num(0, 50, 1, "%")),
+              (CONF_PLAN_EXPORT_LIMIT, PLAN_DEFAULTS[CONF_PLAN_EXPORT_LIMIT], _num(0, 100, 0.1, "kW"))]
     for sensor in PLAN_SENSORS:
         full_h, derate = PLAN_WEIGHTS[sensor]
         for side in ("consumption", "production"):
@@ -422,9 +415,9 @@ def _plan_schema(current: dict, devices: dict) -> dict:
         selector.EntitySelector(selector.EntitySelectorConfig(domain=["number", "input_number"]))
     for key in (CONF_PLAN_MINIMUM_CAP, CONF_PLAN_HOLD_ABOVE_MINIMUM):
         out[vol.Optional(key, default=current.get(key, PLAN_DEFAULTS[key]))] = selector.BooleanSelector()
-    if devices:
-        out[vol.Optional(CONF_PLAN_SPREAD, description={"suggested_value": [
-            e for e in current.get(CONF_PLAN_SPREAD) or [] if e in devices]})] = selector.SelectSelector(
+    for key in (CONF_PLAN_SPREAD, CONF_PLAN_EXCLUDE_MAX, CONF_PLAN_EXCLUDE_MIN) if devices else ():
+        out[vol.Optional(key, description={"suggested_value": [
+            e for e in current.get(key) or [] if e in devices]})] = selector.SelectSelector(
             selector.SelectSelectorConfig(
                 options=[selector.SelectOptionDict(value=k, label=v) for k, v in devices.items()],
                 multiple=True, mode=selector.SelectSelectorMode.DROPDOWN))
@@ -944,16 +937,15 @@ class LoadInsightsOptionsFlow(SectionedFlowMixin, config_entries.OptionsFlow):
         current = dict(self.config_entry.options)
         if not current.get(CONF_WEATHER_ENTITY):
             current[CONF_WEATHER_ENTITY] = _single_weather_entity(self.hass)
-        manager = await async_get_manager(self.hass)
-        devices = {d.energy: d.label for d in SiteModel.from_prefs(manager.data).devices}
-        return self.async_show_form(step_id="inputs", data_schema=vol.Schema(_inputs_schema(current, devices)))
+        return self.async_show_form(step_id="inputs", data_schema=vol.Schema(_inputs_schema(current)))
 
     async def async_step_plan(self, user_input: dict[str, Any] | None = None):
         """SOC planning: the horizon, the scales and each planning sensor's
         weights (insights/planning.py). Every other page's options are
         carried over whole."""
         if user_input is not None:
-            own = {k for k, _, _ in _plan_fields()} | {CONF_PLAN_FULL_SOC_ENTITY, CONF_PLAN_SPREAD, CONF_PLAN_MINIMUM_CAP, CONF_PLAN_HOLD_ABOVE_MINIMUM}
+            own = {k for k, _, _ in _plan_fields()} | {CONF_PLAN_FULL_SOC_ENTITY, CONF_PLAN_SPREAD, CONF_PLAN_EXCLUDE_MAX,
+                                                     CONF_PLAN_EXCLUDE_MIN, CONF_PLAN_MINIMUM_CAP, CONF_PLAN_HOLD_ABOVE_MINIMUM}
             keep = {k: v for k, v in self.config_entry.options.items() if k not in own}
             # a 0 is an answer (no derate, no floor), and so is an unticked cap (False == 0); an emptied selector clears
             return self.async_create_entry(data={**keep, **{

@@ -246,10 +246,39 @@ def test_the_margin_leaves_more_room_and_the_target_stays_within_0_100():
            "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
     use, sun = {k: 0.5 for k in KEYS}, day_sun(3.0)
     t = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, {**cfg, "target_margin": 10})["target"]
-    assert t["value"] == 60 and t["attributes"]["margin"] == 10
+    assert t["value"] == 60 and t["attributes"]["top_buffer"] == 10
     # a dull week: the minimum holds the target far above 100 - it is kept at 100
     dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, {**cfg, "target_margin": 10})
     assert dull["target"]["value"] == 100 and dull["minimum"]["attributes"]["raw_value"] > 100
+
+
+def test_the_max_soc_keeps_room_only_for_the_surplus_above_the_export_limit():
+    """2026-12-11 (the owner): a site that may export needs room in the pack only
+    for what the sun makes above its use and the export limit. One flat day from
+    10:00: surpluses 1.3 1.9 2.5 1.9 1.3 0.7 0.1 kWh peak S at 9.7 kWh; with
+    1 kW leaving by the grid 0.3 0.9 1.5 0.9 0.3, 3.9 kWh."""
+    flat = ((1e9, 0), (1e9, 0))
+    cfg = {"days": 1, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 0,
+           "weights": {n: flat for n in ("target", "minimum", "excess")}}
+    use, sun = {k: 0.5 for k in KEYS}, day_sun(3.0)
+    none = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, cfg)["target"]
+    some = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, {**cfg, "export_limit": 1.0})["target"]
+    assert none["value"] == round(100 - 9.7 / 50 * 100) == 81
+    assert some["value"] == round(100 - 3.9 / 50 * 100) == 92 and some["attributes"]["export_limit_kw"] == 1.0
+
+
+def test_each_number_can_leave_its_own_loads_out_of_the_house_forecast():
+    """2026-12-11 (the owner): a charger left out of the Max SOC only - the
+    minimum still plans on the whole house."""
+    flat = ((1e9, 0), (1e9, 0))
+    cfg = {"days": 1, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 0,
+           "weights": {n: flat for n in ("target", "minimum", "excess")}}
+    house, without = {k: 1.0 for k in KEYS}, {k: 0.5 for k in KEYS}
+    sun = day_sun(3.0)
+    both = PL.plan_all(NOW, house, sun, 50.0, 50.0, 100.0, cfg)
+    split = PL.plan_all(NOW, house, sun, 50.0, 50.0, 100.0, cfg, use_for={"target": without})
+    assert split["minimum"] == both["minimum"]
+    assert split["target"]["value"] < both["target"]["value"]
 
 
 def test_a_grid_tied_site_holds_the_target_above_the_floor_not_the_minimum():

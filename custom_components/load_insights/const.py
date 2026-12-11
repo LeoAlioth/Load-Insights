@@ -31,9 +31,9 @@ CONF_BATTERY_CAPACITY_ENTITY = "battery_capacity_entity"
 # 2026-09-28 each device kept its own under "device_state_sensors" - see
 # insights.inputs.migrate_inputs.
 CONF_INPUT_LINKS = "input_links"
-# Energy dashboard devices (statistic ids) "Not in the house forecast": never
-# added to it, their energy always comes out of the own part of the meter that
-# holds them (insights.profile.assemble). Their own forecast sensors are unchanged.
+# The old "Not in the house forecast" list, removed 2026-12-11 (the owner): every
+# load is in the house forecast; the SOC planning leaves loads out per number
+# (CONF_PLAN_EXCLUDE_MAX / _MIN). Read only by the migration (__init__._migrate_plan).
 CONF_FORECAST_EXCLUDE = "forecast_exclude"
 
 # SOC planning (the "SOC planning" options page; insights/planning.py).
@@ -53,17 +53,30 @@ CONF_PLAN_MINIMUM_CAP = "plan_minimum_cap"
 # The target SOC held at least this many points above the minimum (planning.plan_all):
 # the dip must be covered before room is left for the sun (the owner, 2026-12-06)
 CONF_PLAN_TARGET_OFFSET = "plan_target_offset"
-# Extra room left for the sun below the target, in points of the pack (the owner, 2026-12-07:
+# The Top buffer (named so 2026-12-11; the key kept): extra room left for the sun below the
+# Max SOC, in points of the pack (the owner, 2026-12-07:
 # the slots of a grid-charging inverter follow the target, so the forecast's own error is covered)
 CONF_PLAN_TARGET_MARGIN = "plan_target_margin"
 # On: the target is held above the minimum SOC (off-grid: the pack alone carries the dip).
 # Off (default): above the floor only (grid-tied: the grid carries the dip; the owner, 2026-12-07).
 CONF_PLAN_HOLD_ABOVE_MINIMUM = "plan_hold_above_minimum"
 CONF_PLAN_SPREAD = "plan_spread_evenly"               # devices planned with their energy spread evenly
+# kW the site may export (the owner, 2026-12-11): only the surplus above it needs room in the pack.
+# 0 = zero export / off-grid, today's figure.
+CONF_PLAN_EXPORT_LIMIT = "plan_export_limit"
+# Energy dashboard devices left out of the house forecast the Max SOC / the Min SOC is planned on
+# (the owner, 2026-12-11): chargers out of the Max SOC by default (ticked once, remembered in
+# CONF_PLAN_CHARGERS_SEEDED so an unticked one stays so), nothing out of the Min SOC.
+CONF_PLAN_EXCLUDE_MAX = "plan_exclude_max"
+CONF_PLAN_EXCLUDE_MIN = "plan_exclude_min"
+CONF_PLAN_CHARGERS_SEEDED = "plan_chargers_seeded"
+OCPP_DOMAIN = "ocpp"
+JUGGLER_EVSE = "evse"                                 # a Load Juggler entry's device_type for a charger
 PLAN_DEFAULTS = {
     CONF_PLAN_DAYS: 5, CONF_PLAN_PRODUCTION_SCALE: 1.0, CONF_PLAN_CONSUMPTION_SCALE: 1.0,
     CONF_PLAN_FULL_SOC: 100, CONF_PLAN_MINIMUM_FLOOR: 10, CONF_PLAN_MINIMUM_CAP: False,
     CONF_PLAN_TARGET_OFFSET: 5, CONF_PLAN_TARGET_MARGIN: 10, CONF_PLAN_HOLD_ABOVE_MINIMUM: False,
+    CONF_PLAN_EXPORT_LIMIT: 0.0,
 }
 PLAN_SENSORS = ("target", "minimum", "excess")
 # per sensor and side: (full hours, derate %/h)

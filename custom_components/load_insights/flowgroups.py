@@ -13,12 +13,12 @@ def _abc(prefix: str) -> tuple:
 
 _PLAN = [
     ("scope", ("plan_days", "plan_production_scale", "plan_consumption_scale"), False),
-    ("battery", ("plan_full_soc", "plan_full_soc_entity", "plan_minimum_floor", "plan_target_offset", "plan_target_margin", "plan_minimum_cap", "plan_hold_above_minimum"), False),
+    ("battery", ("plan_full_soc", "plan_full_soc_entity", "plan_minimum_floor", "plan_target_offset", "plan_target_margin", "plan_export_limit", "plan_minimum_cap", "plan_hold_above_minimum"), False),
 ] + [
     (sensor, tuple(f"plan_{sensor}_{side}_{what}" for side in ("consumption", "production")
                    for what in ("full_hours", "derate")), True)
     for sensor in ("target", "minimum", "excess")
-] + [("devices", ("plan_spread_evenly",), False)]
+] + [("devices", ("plan_exclude_max", "plan_exclude_min", "plan_spread_evenly"), False)]
 
 _GRID = [
     ("meter", ("grid_device", "source_kind"), False),
@@ -46,7 +46,6 @@ _HEAT = [
 _INPUTS = [
     ("weather", ("weather_entity", "outdoor_temperature_entity"), False),
     ("other", ("calendar_entities", "input_entities", "battery_capacity_entity"), False),
-    ("forecast", ("forecast_exclude",), False),
 ]
 
 _DETECTION = [

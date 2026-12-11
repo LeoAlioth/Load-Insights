@@ -12,10 +12,17 @@ from homeassistant.helpers import area_registry as ar, device_registry as dr, en
 from homeassistant.helpers.debounce import Debouncer
 
 from .const import (
+    CONF_FORECAST_EXCLUDE,
     CONF_NAME,
     CONF_PAIR_REVISION,
+    CONF_PLAN_CHARGERS_SEEDED,
+    CONF_PLAN_EXCLUDE_MAX,
     DEFAULT_NAME,
     DOMAIN,
+    JUGGLER_DEVICE_TYPE,
+    JUGGLER_DOMAIN,
+    JUGGLER_EVSE,
+    OCPP_DOMAIN,
     SERVICE_BACKFILL_STATISTICS,
     SERVICE_NAME_LOAD,
     SERVICE_PROFILE_PASSES,
@@ -208,8 +215,69 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
     return True
 
 
+# (old key, new key) of the SOC planning entities, 2026-12-11: the target became the Max SOC
+PLAN_RENAMES = (("soc_target", "max_soc"), ("soc_minimum", "min_soc"))
+
+
+@callback
+def _chargers(hass: HomeAssistant, site: SiteModel) -> list[str]:
+    """The Energy dashboard devices that are EV chargers: their energy sensor
+    belongs to a Load Juggler charger entry or to the ocpp integration, by the
+    entity's own entry or its device's. No name hints: a wrong match would
+    silently take a real load out of the Max SOC."""
+    ents, devs = er.async_get(hass), dr.async_get(hass)
+    ids = {e.entry_id for e in hass.config_entries.async_entries(JUGGLER_DOMAIN)
+           if e.data.get(JUGGLER_DEVICE_TYPE, JUGGLER_EVSE) == JUGGLER_EVSE}
+    ids |= {e.entry_id for e in hass.config_entries.async_entries(OCPP_DOMAIN)}
+    out = []
+    for d in site.devices:
+        ent = ents.async_get(d.energy)
+        if ent is None:
+            continue
+        dev = devs.async_get(ent.device_id) if ent.device_id else None
+        if ent.config_entry_id in ids or (dev is not None and ids & set(dev.config_entries)):
+            out.append(d.energy)
+    return out
+
+
+@callback
+def _migrate_plan(hass: HomeAssistant, entry: ConfigEntry, site: SiteModel) -> dict:
+    """The SOC planning as of 2026-12-11 (the owner): the target and minimum
+    entities take their new keys with their history (an entity id renamed in
+    the registry keeps its recorder rows), "Not in the house forecast" moves
+    into "Left out of Max SOC", and every charger not ticked there before is
+    ticked once - remembered, so one the owner unticks stays unticked.
+    Returns the options to store."""
+    registry = er.async_get(hass)
+    for old, new in PLAN_RENAMES:
+        eid = registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{old}")
+        if eid is None or registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{new}"):
+            continue
+        new_eid = eid[: -len(old)] + new if eid.endswith(f"_{old}") else eid    # an id the owner chose stays
+        if new_eid != eid and registry.async_get(new_eid) is not None:
+            new_eid = eid
+        registry.async_update_entity(eid, new_unique_id=f"{entry.entry_id}_{new}", new_entity_id=new_eid)
+    options = dict(entry.options)
+    out_max = list(options.get(CONF_PLAN_EXCLUDE_MAX) or [])
+    for e in options.pop(CONF_FORECAST_EXCLUDE, None) or []:
+        if e not in out_max:
+            out_max.append(e)
+    seeded = list(options.get(CONF_PLAN_CHARGERS_SEEDED) or [])
+    for e in _chargers(hass, site):
+        if e not in seeded:
+            seeded.append(e)
+            if e not in out_max:
+                out_max.append(e)
+    if out_max or CONF_PLAN_EXCLUDE_MAX in options:
+        options[CONF_PLAN_EXCLUDE_MAX] = out_max
+    if seeded:
+        options[CONF_PLAN_CHARGERS_SEEDED] = seeded
+    return options
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    moved = migrate_inputs(dict(entry.options))
+    moved = _migrate_plan(hass, entry, SiteModel.from_prefs((await async_get_manager(hass)).data))
+    moved = migrate_inputs(moved)
     if moved != dict(entry.options):
         # before the update listener exists, so this does not reload
         hass.config_entries.async_update_entry(entry, options=moved)

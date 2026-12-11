@@ -1,18 +1,20 @@
 """Battery SOC planning from the house forecast and the sun forecast. Pure.
 
 One hourly balance, three readings of it (ported from Kozolec's three
-template helpers, 2026-10-17):
+template helpers, 2026-10-17; the target became the Max SOC, 2026-12-11 - the
+key "target" stays inside, the sensors and the options page say Max SOC):
 
     net_i = w_p(i) x production_scale x production_i - w_c(i) x consumption_scale x use_i
     S_i   = net_0 + ... + net_i          (kWh; i = 0 is the hour under way)
     w(i)  = max(1 - drop x max(i - full_h, 0), 0)     per side, with its own full_h and drop
 
-    target  = full - max(0, max S) / capacity x 100     room for the strongest stretch,
-              held at or above minimum + target_offset (raw_value attribute keeps it unheld)
+    max SOC = full - max(0, max S') / capacity x 100 - top buffer     room for the strongest stretch,
+              S' charging only what the hour's surplus has above the export limit (kW, 0 = no export),
+              held at or above floor (or minimum) + target_offset (raw_value attribute keeps it unheld)
     minimum = floor + max(0, -min S) / capacity x 100   cover for the weakest
     excess  = each calendar day's peak of S, less the energy the pack still takes to be full
 
-``plan_all`` publishes the target and the minimum as percentages held to
+``plan_all`` publishes the max and the minimum as percentages held to
 0-100 (the minimum by ``capped_minimum`` when its cap is on); the raw values stay
 in a ``raw_value`` attribute. The functions above it stay raw. A reading is
 None when any hour it needs is missing, and the caller keeps its last value
@@ -73,6 +75,18 @@ def spread_evenly(use: Dict[float, float], parts: Sequence[Dict[float, float]]) 
         for k, v in hourly.items():
             if k in out:
                 out[k] = max(out[k] - v + even, 0.0)
+    return out
+
+
+def leave_out(use: Dict[float, float], parts: Sequence[Dict[float, float]]) -> Dict[float, float]:
+    """``use`` less each part's forecast hour by hour, never below zero: the
+    house forecast one SOC number is planned on, its left-out loads taken out
+    (the owner, 2026-12-11: chargers out of the Max SOC)."""
+    out = dict(use)
+    for hourly in parts:
+        for k, v in (hourly or {}).items():
+            if k in out:
+                out[k] = max(out[k] - v, 0.0)
     return out
 
 
@@ -146,10 +160,27 @@ def _extremes(bal: Balance, tz) -> dict:
             "dip_kwh": round(dip, 2), "dip_at": _at(bal.keys[lo], tz) if dip > 0 else None}
 
 
-def target(bal: Balance, full_soc: float, capacity: float, tz) -> Tuple[int, dict]:
-    """Full less the highest point of S, as points of the pack."""
+def kept(bal: Balance, export_kw: float) -> Balance:
+    """The balance as the pack sees it where the site may export ``export_kw``:
+    an hour's surplus up to the limit leaves by the grid, only what is above it
+    must go into the pack; a deficit hour draws as it is."""
+    if export_kw <= 0:
+        return bal
+    net = tuple(v - min(max(v, 0.0), export_kw) for v in bal.net)
+    run, total = [], 0.0
+    for v in net:
+        total += v
+        run.append(total)
+    return Balance(bal.keys, net, tuple(run))
+
+
+def target(bal: Balance, full_soc: float, capacity: float, tz, export_kw: float = 0.0) -> Tuple[int, dict]:
+    """The Max SOC before its buffer: full less the highest point of S, as
+    points of the pack, S keeping only the surplus above the export limit."""
+    bal = kept(bal, export_kw)
     value = round(full_soc - max(0.0, max(bal.running)) / capacity * 100.0)
-    return value, {**_extremes(bal, tz), "full_soc": full_soc, "days": _days(bal, capacity, tz)}
+    return value, {**_extremes(bal, tz), "full_soc": full_soc, "export_limit_kw": export_kw,
+                   "days": _days(bal, capacity, tz)}
 
 
 def minimum(bal: Balance, floor: float, capacity: float, tz) -> Tuple[int, dict]:
@@ -346,15 +377,18 @@ def room_from_series(samples, now: datetime) -> Optional[float]:
 
 
 def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, float], capacity: Optional[float],
-             soc: Optional[float], full_soc: float, cfg: dict, tz=None) -> Dict[str, Optional[dict]]:
+             soc: Optional[float], full_soc: float, cfg: dict, tz=None,
+             use_for: Optional[Dict[str, Dict[float, float]]] = None) -> Dict[str, Optional[dict]]:
     """The three sensors from one set of inputs - what the coordinator and a
     replay both call. ``cfg``: ``days`` (1-7), ``production_scale``,
     ``consumption_scale``, ``floor``, ``minimum_cap`` (optional; on, the minimum is
     held by ``capped_minimum``), ``target_offset`` (the target is held at
     least that far above the minimum), ``hold_above_minimum`` (default off: the target is held
     above the floor; on: above the minimum), ``target_margin`` (points taken off the
-    target first, more room for the sun; the held target is then kept to 0-100) and ``weights[sensor] = (consumption
-    (full_h, drop), production (full_h, drop))``. -> {sensor: {"value",
+    target first, more room for the sun - the Top buffer; the held target is then kept to 0-100),
+    ``export_limit`` (kW the site may export, default 0) and ``weights[sensor] = (consumption
+    (full_h, drop), production (full_h, drop))``. ``use_for[sensor]``: that
+    sensor's own house forecast (the loads left out of it), else ``use``. -> {sensor: {"value",
     "attributes"}} with None for a sensor whose hours are not all there (the
     caller keeps its last value)."""
     tz = tz or now.tzinfo
@@ -373,14 +407,14 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
                 "production": {"full_hours": spec[n].production.full_h, "derate_per_hour": spec[n].production.drop}}
 
     def one(n, hours, under_way, read, extra=None):
-        bal = balance(now, hours, production, use, spec[n], ps, cs, under_way=under_way)
+        bal = balance(now, hours, production, (use_for or {}).get(n, use), spec[n], ps, cs, under_way=under_way)
         if bal is None or (n == "excess" and soc is None):
             return None
         v, a = read(bal)
         return {"value": v, "attributes": {**a, **common, "weights": weights_of(n), **(extra or {})}}
 
     out = {
-        "target": one("target", days * 24, False, lambda b: target(b, full_soc, capacity, tz)),
+        "target": one("target", days * 24, False, lambda b: target(b, full_soc, capacity, tz, float(cfg.get("export_limit") or 0.0))),
         "minimum": one("minimum", days * 24, False, lambda b: minimum(b, cfg["floor"], capacity, tz)),
         "excess": one("excess", hours_until_day(now, days), True,
                       lambda b: excess(b, days, max(0.0, (100.0 - soc) / 100.0 * capacity), tz), {"soc": soc}),
@@ -397,10 +431,10 @@ def plan_all(now: datetime, use: Dict[float, float], production: Dict[float, flo
         m["value"] = max(0, min(100, m["value"]))
     t = out["target"]
     if t is not None:
-        # The margin: more room for the sun than the forecast alone asks for.
+        # The top buffer: more room for the sun than the forecast alone asks for.
         margin = int(cfg.get("target_margin") or 0)
         t["value"] -= margin
-        t["attributes"]["margin"] = margin
+        t["attributes"]["top_buffer"] = margin
     hold_min = cfg.get("hold_above_minimum", False)
     base = (m["value"] if m is not None else None) if hold_min else cfg.get("floor")
     if t is not None and base is not None:

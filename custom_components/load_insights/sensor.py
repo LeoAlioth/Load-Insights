@@ -349,14 +349,11 @@ class ForecastPowerSensor(_PowerW, _Base):
         }
         if fc.parts:
             attrs["parts"] = list(fc.parts)       # what the (built) forecast is the sum of
-        if self._which == "consumption" and data.forecast_left_out:
-            attrs["left_out_devices"] = list(data.forecast_left_out)
         if self._which == "remainder":
             # a young top-level device (own fit under PART_MIN_WEEKS) stays in the remainder
             attrs["subtracted_devices"] = [
                 d.label for d in data.site.remainder_devices()
-                if d.label in data.forecast_left_out
-                or (d.energy in data.devices and data.devices[d.energy].span_weeks >= PART_MIN_WEEKS)]
+                if d.energy in data.devices and data.devices[d.energy].span_weeks >= PART_MIN_WEEKS]
             # Before this instant at least one device was not yet metered, so
             # its energy is inside the remainder for those hours - by design.
             attrs["remainder_complete_since"] = (
@@ -884,7 +881,9 @@ class BatterySocForecastSensor(_GridBase):
         }
 
 
-PLAN_ENTITIES = (("soc_target", "target"), ("soc_minimum", "minimum"), ("daily_excess", "excess"),
+# keys renamed 2026-12-11 (soc_target -> max_soc, soc_minimum -> min_soc), entities moved by
+# __init__._migrate_plan so their history stays; Load Juggler's inverter reads ..._max_soc
+PLAN_ENTITIES = (("max_soc", "target"), ("min_soc", "minimum"), ("daily_excess", "excess"),
                  ("base_consumption", "base"))
 
 

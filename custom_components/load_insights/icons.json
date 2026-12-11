@@ -34,10 +34,10 @@
             "named_load_power": {
                 "default": "mdi:flash"
             },
-            "soc_target": {
+            "max_soc": {
                 "default": "mdi:battery-arrow-up-outline"
             },
-            "soc_minimum": {
+            "min_soc": {
                 "default": "mdi:battery-arrow-down-outline"
             },
             "daily_excess": {

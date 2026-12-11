@@ -81,11 +81,11 @@
             "named_load_energy": {
                 "name": "Energy"
             },
-            "soc_target": {
-                "name": "SOC target"
+            "max_soc": {
+                "name": "Max SOC"
             },
-            "soc_minimum": {
-                "name": "SOC minimum"
+            "min_soc": {
+                "name": "Min SOC"
             },
             "daily_excess": {
                 "name": "Daily excess"
@@ -216,15 +216,6 @@
                             "calendar_entities": "Link any calendars. Load Insights works out from past events what each one means for consumption - an away calendar, a bookings calendar - and ignores one that turns out to mean nothing. Event titles are learned separately where they differ from the calendar's average.",
                             "input_entities": "Any entity worth trying as an explanation - a tariff block, an electricity price, irradiance, an occupancy sensor, a thermostat. Load Insights works out from its recorded history whether it explains consumption, and ignores it if not. A sensor with few values is used as it is; a numeric one is cut into bands. Load detection reads them too: a switch, a thermostat's heating or anything else that goes on and off says when a load runs.",
                             "battery_capacity_entity": "Optional. A sensor (Wh or kWh) with the battery's usable capacity - for example installed Ah x state of health x nominal voltage from the BMS, so the size follows the pack's ageing. While it reads, it replaces the capacity entered on the Energy dashboard; when it is unavailable, its last reading is kept."
-                        }
-                    },
-                    "forecast": {
-                        "name": "House forecast",
-                        "data": {
-                            "forecast_exclude": "Not in the house forecast"
-                        },
-                        "data_description": {
-                            "forecast_exclude": "Dashboard devices to leave out of the house forecast - a car charger, a pump run on demand. The house forecast is built from its parts and these are never added to it: their energy always comes out of the part that holds them, even while they are too young to count as a part. Their own forecasts are unchanged."
                         }
                     }
                 }
@@ -571,7 +562,7 @@
             },
             "plan": {
                 "title": "SOC planning",
-                "description": "Three sensors plan the battery from the house forecast and the Energy dashboard's sun forecast: the target (room for the strongest stretch), the minimum (cover for the weakest) and the daily excess. Each counts a side at full weight for so many hours, then less per hour, so the far days move it less. Values can be negative; the consumer clamps them.",
+                "description": "Three sensors plan the battery from the house forecast and the Energy dashboard's sun forecast: the Max SOC (room for the strongest stretch of sun, less the top buffer), the Min SOC (cover for the weakest stretch) and the daily excess. Each counts a side at full weight for so many hours, then less per hour, so the far days move it less. The Max and Min SOC are held to 0-100 %; the raw values stay in raw_value.",
                 "sections": {
                     "scope": {
                         "name": "Horizon and scales",
@@ -581,7 +572,7 @@
                             "plan_consumption_scale": "Consumption forecast scale"
                         },
                         "data_description": {
-                            "plan_days": "How far ahead the target and the minimum look, and how many days the daily excess lists.",
+                            "plan_days": "How far ahead the Max SOC and the Min SOC look, and how many days the daily excess lists.",
                             "plan_production_scale": "Share of the Energy dashboard's sun forecast to count on, for all three sensors.",
                             "plan_consumption_scale": "Multiplies the house forecast, for all three sensors."
                         }
@@ -592,22 +583,24 @@
                             "plan_full_soc": "Full SOC (%)",
                             "plan_full_soc_entity": "Full SOC entity",
                             "plan_minimum_floor": "Minimum SOC floor (%)",
-                            "plan_target_offset": "Target SOC above minimum (%)",
-                            "plan_target_margin": "Extra room for the sun (%)",
+                            "plan_target_offset": "Max SOC above the floor or minimum (%)",
+                            "plan_target_margin": "Top buffer (%)",
+                            "plan_export_limit": "Export limit (kW)",
                             "plan_minimum_cap": "Cap the minimum SOC",
-                            "plan_hold_above_minimum": "Hold the target above the minimum SOC"
+                            "plan_hold_above_minimum": "Hold the Max SOC above the Min SOC"
                         },
                         "data_description": {
-                            "plan_full_soc": "The target counts down from here. Used when no entity below is set or it does not read.",
+                            "plan_full_soc": "The Max SOC counts down from here. Used when no entity below is set or it does not read.",
                             "plan_full_soc_entity": "Optional. A number that holds the full level, for example the SOC limit a load manager uses.",
-                            "plan_target_offset": "Points the target SOC is held above the minimum SOC. A sunny forecast can put the room for the sun below the dip the pack must cover; the target then follows the minimum plus this offset. The unheld value stays in the target sensor's raw_value attribute.",
-                            "plan_target_margin": "Points taken off the target SOC on top of the room the forecast asks for, so a sunnier day than forecast still fits. The target is then held above the minimum as set above, and never outside 0-100 %.",
-                            "plan_minimum_cap": "Holds the minimum SOC between 0 and 100 %, or the target SOC when that is lower, so a dull spell deeper than the pack does not ask for more than it holds. The uncapped value stays in the sensor's raw_value attribute, and capped_by says what held it. Off: the raw value.",
-                            "plan_hold_above_minimum": "Off by default. On: the target SOC is held at least Target SOC above minimum points above the minimum SOC, so the pack alone carries the next dull spell - for an off-grid site. Off: above the floor only, so the sun keeps its room and the grid carries the dull spell - for a grid-tied site. held_by on the target says which held it."
+                            "plan_target_offset": "Points the Max SOC is held above the floor (or the Min SOC, with the option below on). A sunny forecast can put the room for the sun below that; the Max SOC then follows it plus this offset. The unheld value stays in the Max SOC sensor's raw_value attribute.",
+                            "plan_target_margin": "Points kept free at the top of the pack on top of the room the forecast asks for, so a sunnier day than forecast still fits. The Max SOC is then held as set above, and never outside 0-100 %.",
+                            "plan_export_limit": "What the site may export, in kW. Only the sun above the house's use and this limit needs room in the pack, so the Max SOC leaves room for what would otherwise be clipped. 0: no export (zero export or off-grid).",
+                            "plan_minimum_cap": "Holds the Min SOC between 0 and 100 %, or the Max SOC when that is lower, so a dull spell deeper than the pack does not ask for more than it holds. The uncapped value stays in the sensor's raw_value attribute, and capped_by says what held it. Off: the raw value.",
+                            "plan_hold_above_minimum": "Off by default. On: the Max SOC is held at least the points above at or over the Min SOC, so the pack alone carries the next dull spell - for an off-grid site. Off: above the floor only, so the sun keeps its room and the grid carries the dull spell - for a grid-tied site. held_by on the Max SOC says which held it."
                         }
                     },
                     "target": {
-                        "name": "Target weights",
+                        "name": "Max SOC weights",
                         "data": {
                             "plan_target_consumption_full_hours": "Consumption, full weight (h)",
                             "plan_target_consumption_derate": "Consumption, less per hour (%/h)",
@@ -616,7 +609,7 @@
                         }
                     },
                     "minimum": {
-                        "name": "Minimum weights",
+                        "name": "Min SOC weights",
                         "data": {
                             "plan_minimum_consumption_full_hours": "Consumption, full weight (h)",
                             "plan_minimum_consumption_derate": "Consumption, less per hour (%/h)",
@@ -636,9 +629,13 @@
                     "devices": {
                         "name": "Devices",
                         "data": {
+                            "plan_exclude_max": "Left out of the Max SOC",
+                            "plan_exclude_min": "Left out of the Min SOC",
                             "plan_spread_evenly": "Planned with their energy spread evenly"
                         },
                         "data_description": {
+                            "plan_exclude_max": "Dashboard devices whose forecast is taken out of the house forecast the Max SOC is planned on - a car charger, whose midday charge is never sure, so the pack keeps room for the sun it might have taken. Car chargers (Load Juggler or OCPP) are ticked here once; untick one to count it.",
+                            "plan_exclude_min": "Dashboard devices whose forecast is taken out of the house forecast the Min SOC is planned on - a car charged from the grid at night, which the pack should not cover. Empty by default.",
                             "plan_spread_evenly": "Devices whose energy the three planning sensors spread evenly over the horizon instead of where it is forecast - a hot water tank or heater whose boost moves to midday while a dull spell needs it round the clock. Only the planning sensors; their forecasts are unchanged."
                         }
                     }

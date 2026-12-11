@@ -149,7 +149,7 @@ def test_sun_window_and_base_read_the_raw_sun():
     c._plan_last = {}
     cons = SimpleNamespace(hourly=[(datetime.fromtimestamp(h, TZ), 0.4) for h in H])
     s = SimpleNamespace(devices=[], battery_capacity_kwh=None)
-    out = c._plan(s, NOW, cons, {}, [], {h: 0.0 for h in H}, WH, None, {})
+    out = c._plan(s, NOW, cons, {}, {h: 0.0 for h in H}, WH, None, {})
     assert out["sun"] is not None and out["sun"]["starts"] is not None, out["sun"]
 
 

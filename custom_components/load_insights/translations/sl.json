@@ -81,11 +81,11 @@
             "named_load_energy": {
                 "name": "Energija"
             },
-            "soc_target": {
-                "name": "Ciljni SOC"
+            "max_soc": {
+                "name": "Največji SOC"
             },
-            "soc_minimum": {
-                "name": "Minimalni SOC"
+            "min_soc": {
+                "name": "Najmanjši SOC"
             },
             "daily_excess": {
                 "name": "Dnevni presežek"
@@ -216,15 +216,6 @@
                             "calendar_entities": "Povežite poljubne koledarje. Load Insights iz preteklih dogodkov ugotovi, kaj vsak pomeni za porabo - koledar odsotnosti, koledar rezervacij - in prezre tistega, ki se izkaže za nepomembnega. Naslovi dogodkov se učijo ločeno, kjer se razlikujejo od povprečja koledarja.",
                             "input_entities": "Poljubna entiteta, ki bi lahko pojasnila porabo - časovni blok tarife, cena elektrike, obsevanost, senzor prisotnosti, termostat. Load Insights iz zabeležene zgodovine ugotovi, ali porabo pojasnjuje, in jo sicer prezre. Senzor z malo vrednostmi se uporabi tak, kot je; številski se razdeli v razrede. Bere jih tudi zaznavanje porabnikov: stikalo, ogrevanje termostata ali karkoli drugega, kar se vklaplja in izklaplja, pove, kdaj breme teče.",
                             "battery_capacity_entity": "Neobvezno. Senzor (Wh ali kWh) z uporabno kapaciteto baterije - na primer vgrajeni Ah x zdravje baterije x nazivna napetost iz BMS, da velikost sledi staranju baterije. Dokler daje vrednost, nadomesti kapaciteto, vpisano na nadzorni plošči Energija; ko ni na voljo, velja njegova zadnja vrednost."
-                        }
-                    },
-                    "forecast": {
-                        "name": "Napoved porabe hiše",
-                        "data": {
-                            "forecast_exclude": "Ni v napovedi porabe hiše"
-                        },
-                        "data_description": {
-                            "forecast_exclude": "Naprave z nadzorne plošče, ki naj ne bodo v napovedi porabe hiše - polnilnica avtomobila, črpalka na zahtevo. Napoved hiše se sestavi iz delov in teh se ji nikoli ne prišteje: njihova energija vedno gre iz dela, ki jih vsebuje, tudi dokler so premladi, da bi veljali za del. Njihove lastne napovedi ostanejo enake."
                         }
                     }
                 }
@@ -571,7 +562,7 @@
             },
             "plan": {
                 "title": "Načrtovanje SOC",
-                "description": "Trije senzorji načrtujejo baterijo iz napovedi hiše in napovedi sonca z nadzorne plošče Energija: cilj (prostor za najmočnejše obdobje), minimum (zaloga za najšibkejše) in dnevni presežek. Vsak šteje stran s polno težo toliko ur, potem pa vsako uro manj, zato oddaljeni dnevi manj vplivajo. Vrednosti so lahko negativne; porabnik jih omeji.",
+                "description": "Trije senzorji načrtujejo baterijo iz napovedi hiše in napovedi sonca z nadzorne plošče Energija: največji SOC (prostor za najmočnejše sončno obdobje, manj zgornja rezerva), najmanjši SOC (zaloga za najšibkejše obdobje) in dnevni presežek. Vsak šteje stran s polno težo toliko ur, potem pa vsako uro manj, zato oddaljeni dnevi manj vplivajo. Največji in najmanjši SOC sta omejena na 0-100 %; surovi vrednosti ostaneta v raw_value.",
                 "sections": {
                     "scope": {
                         "name": "Obzorje in merila",
@@ -581,7 +572,7 @@
                             "plan_consumption_scale": "Merilo napovedi porabe"
                         },
                         "data_description": {
-                            "plan_days": "Kako daleč naprej gledata cilj in minimum in koliko dni našteje dnevni presežek.",
+                            "plan_days": "Kako daleč naprej gledata največji in najmanjši SOC in koliko dni našteje dnevni presežek.",
                             "plan_production_scale": "Delež napovedi sonca z nadzorne plošče Energija, na katerega se računa, za vse tri senzorje.",
                             "plan_consumption_scale": "Pomnoži napoved hiše, za vse tri senzorje."
                         }
@@ -592,22 +583,24 @@
                             "plan_full_soc": "Polna baterija (%)",
                             "plan_full_soc_entity": "Entiteta polne baterije",
                             "plan_minimum_floor": "Spodnja meja minimuma (%)",
-                            "plan_target_offset": "Ciljni SOC nad minimalnim (%)",
-                            "plan_target_margin": "Dodaten prostor za sonce (%)",
-                            "plan_minimum_cap": "Omeji minimalni SOC",
-                            "plan_hold_above_minimum": "Drži ciljni SOC nad minimalnim"
+                            "plan_target_offset": "Največji SOC nad spodnjo mejo ali najmanjšim (%)",
+                            "plan_target_margin": "Zgornja rezerva (%)",
+                            "plan_export_limit": "Omejitev oddaje (kW)",
+                            "plan_minimum_cap": "Omeji najmanjši SOC",
+                            "plan_hold_above_minimum": "Drži največji SOC nad najmanjšim"
                         },
                         "data_description": {
-                            "plan_full_soc": "Cilj šteje navzdol od tod. Velja, kadar spodnja entiteta ni nastavljena ali ne daje vrednosti.",
+                            "plan_full_soc": "Največji SOC šteje navzdol od tod. Velja, kadar spodnja entiteta ni nastavljena ali ne daje vrednosti.",
                             "plan_full_soc_entity": "Neobvezno. Število z ravnjo polne baterije, na primer meja SOC upravljalca bremen.",
-                            "plan_target_offset": "Za koliko točk je ciljni SOC vsaj nad minimalnim SOC. Sončna napoved lahko postavi prostor za sonce pod globino, ki jo mora baterija pokriti; cilj tedaj sledi minimalnemu SOC plus temu odmiku. Neomejena vrednost ostane v atributu raw_value senzorja ciljnega SOC.",
-                            "plan_target_margin": "Za koliko točk se ciljni SOC zniža poleg prostora, ki ga zahteva napoved, da se tudi bolj sončen dan od napovedanega ujame v baterijo. Cilj nato ostane nad minimalnim SOC, kot je nastavljeno zgoraj, in nikoli izven 0-100 %.",
-                            "plan_minimum_cap": "Drži minimalni SOC med 0 in 100 % ali ciljnim SOC, kadar je ta nižji, da oblačno obdobje, globlje od baterije, ne zahteva več, kot baterija hrani. Neomejena vrednost ostane v atributu raw_value senzorja, capped_by pa pove, kaj jo je omejilo. Izklopljeno: surova vrednost.",
-                            "plan_hold_above_minimum": "Privzeto izklopljeno. Vklopljeno: ciljni SOC ostane vsaj za Ciljni SOC nad minimalnim nad minimalnim SOC, da baterija sama prenese naslednje oblačno obdobje - za otočni sistem. Izklopljeno: samo nad spodnjo mejo, da sonce obdrži prostor, oblačno obdobje pa pokrije omrežje - za sistem, priklopljen na omrežje. Atribut held_by ciljnega SOC pove, kaj ga je zadržalo."
+                            "plan_target_offset": "Za koliko točk je največji SOC vsaj nad spodnjo mejo (ali nad najmanjšim SOC, če je spodnja možnost vklopljena). Sončna napoved lahko postavi prostor za sonce nižje; največji SOC tedaj sledi tej meji plus temu odmiku. Neomejena vrednost ostane v atributu raw_value senzorja največjega SOC.",
+                            "plan_target_margin": "Koliko točk na vrhu baterije ostane prostih poleg prostora, ki ga zahteva napoved, da se tudi bolj sončen dan od napovedanega ujame v baterijo. Največji SOC nato ostane, kot je nastavljeno zgoraj, in nikoli izven 0-100 %.",
+                            "plan_export_limit": "Koliko lahko sistem odda v omrežje, v kW. Prostor v bateriji potrebuje samo sonce nad porabo hiše in to mejo, zato največji SOC pusti prostor za tisto, kar bi se sicer porezalo. 0: brez oddaje (ničelna oddaja ali otočni sistem).",
+                            "plan_minimum_cap": "Drži najmanjši SOC med 0 in 100 % ali največjim SOC, kadar je ta nižji, da oblačno obdobje, globlje od baterije, ne zahteva več, kot baterija hrani. Neomejena vrednost ostane v atributu raw_value senzorja, capped_by pa pove, kaj jo je omejilo. Izklopljeno: surova vrednost.",
+                            "plan_hold_above_minimum": "Privzeto izklopljeno. Vklopljeno: največji SOC ostane vsaj za zgornji odmik nad najmanjšim SOC, da baterija sama prenese naslednje oblačno obdobje - za otočni sistem. Izklopljeno: samo nad spodnjo mejo, da sonce obdrži prostor, oblačno obdobje pa pokrije omrežje - za sistem, priklopljen na omrežje. Atribut held_by največjega SOC pove, kaj ga je zadržalo."
                         }
                     },
                     "target": {
-                        "name": "Uteži cilja",
+                        "name": "Uteži največjega SOC",
                         "data": {
                             "plan_target_consumption_full_hours": "Poraba, polna teža (h)",
                             "plan_target_consumption_derate": "Poraba, upad na uro (%/h)",
@@ -616,7 +609,7 @@
                         }
                     },
                     "minimum": {
-                        "name": "Uteži minimuma",
+                        "name": "Uteži najmanjšega SOC",
                         "data": {
                             "plan_minimum_consumption_full_hours": "Poraba, polna teža (h)",
                             "plan_minimum_consumption_derate": "Poraba, upad na uro (%/h)",
@@ -636,9 +629,13 @@
                     "devices": {
                         "name": "Naprave",
                         "data": {
+                            "plan_exclude_max": "Izpuščene iz največjega SOC",
+                            "plan_exclude_min": "Izpuščene iz najmanjšega SOC",
                             "plan_spread_evenly": "Načrtovane z enakomerno razporejeno energijo"
                         },
                         "data_description": {
+                            "plan_exclude_max": "Naprave z nadzorne plošče, katerih napoved se odšteje od napovedi hiše, po kateri se načrtuje največji SOC - polnilnica avtomobila, katere polnjenje opoldne nikoli ni gotovo, zato baterija ohrani prostor za sonce, ki bi ga lahko vzela. Polnilnice (Load Juggler ali OCPP) se tu označijo enkrat; odznačite jo, da se šteje.",
+                            "plan_exclude_min": "Naprave z nadzorne plošče, katerih napoved se odšteje od napovedi hiše, po kateri se načrtuje najmanjši SOC - avto, ki se ponoči polni iz omrežja in ga baterija ne bi smela pokrivati. Privzeto prazno.",
                             "plan_spread_evenly": "Naprave, katerih energijo trije senzorji načrtovanja enakomerno razporedijo čez obzorje namesto tja, kjer je napovedana - bojler ali grelec, katerega boost se prestavi na poldne, medtem ko oblačno obdobje energijo potrebuje celo dan. Samo za senzorje načrtovanja; njihove napovedi ostanejo enake."
                         }
                     }

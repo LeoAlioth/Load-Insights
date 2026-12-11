@@ -29,7 +29,9 @@ from .const import (
     CONF_BATTERY_CAPACITY_ENTITY,
     CONF_CALENDAR_ENTITIES,
     CONF_DETECTION,
-    CONF_FORECAST_EXCLUDE,
+    CONF_PLAN_EXCLUDE_MAX,
+    CONF_PLAN_EXCLUDE_MIN,
+    CONF_PLAN_EXPORT_LIMIT,
     CONF_HEAT_DEVICES,
     JUGGLER_BOOST_OPTION,
     JUGGLER_AWAY_OPTION,
@@ -89,13 +91,13 @@ from .insights.detect import site_topology
 from .insights import heatnudge, snow
 from .insights.grid import GridForecast, build as build_grid
 from .detection import base_load_entities, named_load_energy
-from .insights.planning import absorption_rate, base_consumption, plan_all, room_from_series, spread_evenly, sun_window
+from .insights.planning import absorption_rate, base_consumption, leave_out, plan_all, room_from_series, spread_evenly, sun_window
 from .insights.model import SiteModel
 from .insights.profile import Forecast, assemble, floor_hour, forecast, hour_buckets
 from .insights.scoring import Ledger
 from .insights import roommodel
 from .insights.thermal import KINDS, heating_runs, kwh_per_degree, room_from_thermal
-from .insights.series import combine, coverage, subtract_all
+from .insights.series import combine, coverage
 from .repairs import async_check
 
 STORAGE_VERSION = 1
@@ -137,7 +139,6 @@ class InsightsData:
     remainder_complete_since: Optional[datetime] = None
     devices_without_statistics: tuple = ()
     holidays_known: bool = False
-    forecast_left_out: tuple = ()      # labels of the devices never added to the house forecast
     consumption_fitted: Optional[Forecast] = None   # the house series fitted on its own: supplies the band, kept for comparison
     own_parts: Dict[str, Forecast] = None  # type: ignore[assignment]   # each meter's own part (its series less its mature parts)
     holidays_in_horizon: tuple = ()
@@ -319,12 +320,9 @@ class InsightsCoordinator(DataUpdateCoordinator):
         consumption = combine(series, site.consumption_terms())
         if not consumption:
             raise UpdateFailed("no hourly consumption statistics yet")
-        # Loads the owner leaves out ("Not in the house forecast") are never
-        # added to the house forecast; what is scored against is the
-        # consumption without them. (The remainder is already without every
-        # listed device.)
-        left_out = [e for e in (opts.get(CONF_FORECAST_EXCLUDE) or []) if e in series]
-        scored = subtract_all(consumption, series, left_out) if left_out else consumption
+        # every load is in the house forecast (the "Not in the house forecast" list went 2026-12-11;
+        # the SOC planning leaves loads out per number, _plan)
+        scored = consumption
         remainder_ids = [d.energy for d in site.remainder_devices()]
         complete_since, missing = coverage(series, remainder_ids) if remainder_ids else (None, [])
         labels = {d.energy: d.label for d in site.devices}
@@ -418,7 +416,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
             (cal_signals if stat is None else scoped(cal_signals, links, within, stat)) or None)
         try:
             built, own, house = await self.hass.async_add_executor_job(
-                assemble, rows_of, kids_of, left_out, fitted, fit_part, now, labels, fit_whole)
+                assemble, rows_of, kids_of, (), fitted, fit_part, now, labels, fit_whole)
         except Exception:  # noqa: BLE001 - one bad fit must not take every forecast with it
             _LOGGER.exception("House forecast from its parts failed; using the independent fits")
             built, own, house = {}, {}, None
@@ -473,7 +471,7 @@ class InsightsCoordinator(DataUpdateCoordinator):
                               site.battery_capacity_kwh, topology=topology),
         )
         try:
-            plan = self._plan(site, now, cons_fc, device_fc, left_out, pv, pv_raw, soc, opts)
+            plan = self._plan(site, now, cons_fc, device_fc, pv, pv_raw, soc, opts)
         except Exception:  # noqa: BLE001 - the last readings stand, the forecasts go on
             _LOGGER.exception("SOC planning failed; keeping its last readings")
             plan = dict(self._plan_last)
@@ -516,7 +514,6 @@ class InsightsCoordinator(DataUpdateCoordinator):
             device_rate={d.energy: absorption_rate(series.get(d.energy, ())) for d in site.devices},
             heat=heat,
             heat_devices=tuple(heat_devices),
-            forecast_left_out=tuple(labels.get(e, e) for e in left_out),
             consumption_fitted=cons_fit,
             own_parts={k: v[1] for k, v in own.items() if k},
             holidays_known=hols is not None,
@@ -738,15 +735,21 @@ class InsightsCoordinator(DataUpdateCoordinator):
         return out
 
     def _plan(self, site: SiteModel, now: datetime, cons_fc: Forecast, device_fc: Dict[str, Forecast],
-              left_out: List[str], pv: Dict[float, float], pv_raw: Dict[float, float], soc: Optional[float],
+              pv: Dict[float, float], pv_raw: Dict[float, float], soc: Optional[float],
               opts) -> Dict[str, Optional[dict]]:
         """The three SOC planning readings (insights/planning.py) from the
         house forecast and the dashboard's sun forecast. One that cannot be
         read this time - an hour of the horizon is missing - keeps its last
         reading, and says since when (``held_since``)."""
         use = {t.timestamp(): v for t, v in cons_fc.hourly}
-        spread = [{t.timestamp(): v for t, v in device_fc[s].hourly}
-                  for s in opts.get(CONF_PLAN_SPREAD) or [] if s in device_fc and s not in left_out]
+        hourly = lambda s: {t.timestamp(): v for t, v in device_fc[s].hourly}  # noqa: E731
+        spread_ids = [s for s in opts.get(CONF_PLAN_SPREAD) or [] if s in device_fc]
+        # each number on the house less its own left-out loads (the owner, 2026-12-11: chargers out of
+        # the Max SOC by default); a load left out is not also spread in
+        out_of = {"target": [s for s in opts.get(CONF_PLAN_EXCLUDE_MAX) or [] if s in device_fc],
+                  "minimum": [s for s in opts.get(CONF_PLAN_EXCLUDE_MIN) or [] if s in device_fc], "excess": []}
+        use_for = {n: spread_evenly(leave_out(use, [hourly(s) for s in ids]),
+                                    [hourly(s) for s in spread_ids if s not in ids]) for n, ids in out_of.items()}
         get = lambda key: opts.get(key, PLAN_DEFAULTS[key])  # noqa: E731
         weights = {}
         for n in PLAN_SENSORS:
@@ -758,15 +761,15 @@ class InsightsCoordinator(DataUpdateCoordinator):
                "consumption_scale": get(CONF_PLAN_CONSUMPTION_SCALE), "floor": get(CONF_PLAN_MINIMUM_FLOOR),
                "minimum_cap": bool(get(CONF_PLAN_MINIMUM_CAP)), "target_offset": get(CONF_PLAN_TARGET_OFFSET),
                "target_margin": get(CONF_PLAN_TARGET_MARGIN), "hold_above_minimum": bool(get(CONF_PLAN_HOLD_ABOVE_MINIMUM)),
-               "weights": weights}
-        fresh = plan_all(now, spread_evenly(use, spread), pv, site.battery_capacity_kwh, soc,
-                         full if full is not None else get(CONF_PLAN_FULL_SOC), cfg)
-        names = {s: next((d.label for d in site.devices if d.energy == s), s) for s in opts.get(CONF_PLAN_SPREAD) or []}
+               "export_limit": get(CONF_PLAN_EXPORT_LIMIT), "weights": weights}
+        fresh = plan_all(now, use_for["excess"], pv, site.battery_capacity_kwh, soc,
+                         full if full is not None else get(CONF_PLAN_FULL_SOC), cfg, use_for=use_for)
+        label = lambda s: next((d.label for d in site.devices if d.energy == s), s)  # noqa: E731
         out: Dict[str, Optional[dict]] = {}
         for n, r in fresh.items():
             if r is not None:
-                r["attributes"]["inputs"].update({"spread_evenly": [names[s] for s in names if s in device_fc and s not in left_out],
-                                                  "left_out": [d.label for d in site.devices if d.energy in left_out]})
+                r["attributes"]["inputs"].update({"spread_evenly": [label(s) for s in spread_ids if s not in out_of[n]],
+                                                  "left_out": [label(s) for s in out_of[n]]})
                 self._plan_last[n] = {**r, "held_since": None}
             elif n in self._plan_last:
                 last = self._plan_last[n]
