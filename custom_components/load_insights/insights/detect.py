@@ -534,6 +534,15 @@ EDGE_TAU_S = 10 * 86400.0
 # does for inputs, is the upgrade if coincidences prove costly.
 EVENT_WINDOW_INTERVALS = 3.0
 EVENT_BALANCE = 0.2
+# ...and, once the meter has shown its own multi-phase loads, the legs must be as balanced as theirs are (INS-41,
+# the owner, 2026-12-10): the smallest-to-largest leg ratio of every start filed into an established multi-phase
+# group (count >= MIX_TEST_MIN) is kept (LEG_RATIOS_KEPT of them, saved), and a new start's legs must reach their
+# median less LEG_BALANCE_MADS spreads (MAD). Hiša's 3EM, two thermostat elements cycling every few minutes on B
+# and C: a 1,207 W rise on C and a 2,142 W one on B three seconds apart (0.56) were one B+C start, and the B
+# element's own fall could never end its leg; its kiln's A+C starts read a median of 0.96-0.97 (2026-12-03..10).
+# Below MIX_TEST_MIN ratios kept, EVENT_BALANCE alone.
+LEG_RATIOS_KEPT = 200
+LEG_BALANCE_MADS = 3.0
 # A second clustering dimension - the step's reactive angle, atan2(dQ, dP)
 # in degrees: a pump (~35 deg) and a heater (0 deg) of one size are two kinds
 # of edge (the mixture's groups are bell curves in angle too, never narrower
@@ -2312,6 +2321,7 @@ class PhaseState:
     # dragged the idle floor to -569 W for the rest of the day, so every
     # step after it was measured from nonsense (2026-09-18).
     floor_zero: bool = False
+    exported: bool = False                # a shared meter's phase seen below -EXPORT_FLOOR_W - see Fleet._shared_reading
     ended_upto: Optional[float] = None    # how far a meter's falls were asked about - see _meter_ended
     # this phase's own floor, so a site can ask for more or less sensitivity
     # than the default without touching the measured part
@@ -3831,7 +3841,18 @@ class PhaseState:
         if g is None or len(g.phase) < 2:
             return True
         f = lib.cluster(self.stop_cluster) if self.stop_cluster is not None else None
-        return set(g.phase) <= set(f.phase if f is not None else self.name)
+        if set(g.phase) <= set(f.phase if f is not None else self.name):
+            return True
+        # ...by evidence (INS-41, the owner, 2026-12-10): refused only where the run's rise group has a learned
+        # partner fall group on all its phases - the load is known to stop on them at once (the kiln, the
+        # chargers once learned). Otherwise the fall ends its own phase's leg and the others wait for theirs:
+        # Hiša's B element, merged with a C element into one B+C start, stayed open 12 h, its own -2,043 W fall
+        # refused (2026-12-04 12:51)
+        for pid in lib.partners_of(g.id):
+            p = lib.cluster(pid)
+            if p is not None and set(g.phase) <= set(p.phase):
+                return False
+        return True
 
     def _score(self, o: _Open, watts: float, at: float, new_level: Optional[float] = None) -> Optional[float]:
         return self._score_held(o, watts, at, new_level)[0]
@@ -4025,7 +4046,7 @@ class PhaseState:
                 "idle_diffs": list(self.idle_diffs), "rel_diffs": list(self.rel_diffs), "pending": [list(x) for x in self.pending],
                 "open_edges": [o.as_list() for o in self.open_edges], "last_ts": self.last_ts,
                 "raw_last": list(self.raw_last) if self.raw_last else None, "lag": self.lag, "lead": self.lead,
-                "floor_zero": self.floor_zero, "moving_gaps": [_trim(x, 2) for x in self.moving_gaps], "all_gaps": [_trim(x, 2) for x in self.all_gaps],
+                "floor_zero": self.floor_zero, "exported": self.exported, "moving_gaps": [_trim(x, 2) for x in self.moving_gaps], "all_gaps": [_trim(x, 2) for x in self.all_gaps],
                 "levels": self.levels, "levels_n": self.levels_n, "levels_rep": self.levels_rep,
                 # what a pass was in the middle of deciding - see test_a_restart_is_only_a_pause
                 "moved": self._moved, "ended_upto": self.ended_upto, "last_step_ts": self.last_step_ts,
@@ -4053,7 +4074,7 @@ class PhaseState:
                    open_edges=[_Open.of(x) for x in d.get("open_edges") or []], last_ts=d.get("last_ts"),
                    raw_last=tuple(d["raw_last"]) if d.get("raw_last") else None, lag=float(d.get("lag") or 0.0),
                    lead=float(d.get("lead") or 0.0),
-                   floor_zero=bool(d.get("floor_zero", False)), moving_gaps=list(d.get("moving_gaps") or []), all_gaps=list(d.get("all_gaps") or []),
+                   floor_zero=bool(d.get("floor_zero", False)), exported=bool(d.get("exported", False)), moving_gaps=list(d.get("moving_gaps") or []), all_gaps=list(d.get("all_gaps") or []),
                    levels=None if "levels" in d and d["levels"] is None else list(d.get("levels") or []),
                    levels_n=int(d.get("levels_n") or 0), levels_rep=int(d.get("levels_rep") or 0),
                    _moved=bool(d.get("moved", False)), ended_upto=d.get("ended_upto"),
@@ -5493,6 +5514,8 @@ class Detector:
     run_time: Dict[int, float] = field(default_factory=dict)
     fall_n: Dict[int, float] = field(default_factory=dict)
     order_span: float = 0.0
+    # the leg ratios of starts filed into established multi-phase groups (_form_event, LEG_BALANCE_MADS)
+    leg_ratios: List[float] = field(default_factory=list)
     order_clock: Optional[float] = None
     order_faded: Optional[float] = None
     # what the fleet read of the inputs for this pass: (changes, their times,
@@ -6311,16 +6334,32 @@ class Detector:
                 self._closed(m["ph"], st.second_rise(cluster.id, m["open"]))
         self._closed(None, [])                    # and what forming it split off (_split_rise)
 
+    def leg_balance(self) -> float:
+        """The smallest-to-largest leg ratio a multi-phase start must reach:
+        this meter's established multi-phase starts' median less
+        LEG_BALANCE_MADS spreads, never under EVENT_BALANCE; EVENT_BALANCE
+        until MIX_TEST_MIN of them are kept."""
+        rs = self.leg_ratios
+        if len(rs) < MIX_TEST_MIN:
+            return EVENT_BALANCE
+        mid = _median(rs)
+        return max(EVENT_BALANCE, mid - LEG_BALANCE_MADS * _median([abs(x - mid) for x in rs]))
+
     def _form_event(self, first: dict, pend: List[dict], window: float):
         """``first`` and whatever rose beside it within ``window`` on other
         phases become one event and get its cluster; the members leave the
         pending list. Returns (cluster, members)."""
         members, phases = [first], {first["ph"]}
+        balance = self.leg_balance()
         for q in sorted(pend, key=lambda x: abs(x["since"] - first["since"])):
             if q is first or "fall" in q or q["ph"] in phases or abs(q["since"] - first["since"]) > window:
                 continue
             ws = [m["watts"] for m in members] + [q["watts"]]
-            if min(ws) < EVENT_BALANCE * max(ws):
+            lo, hi = min(members + [q], key=lambda m: m["watts"]), max(members + [q], key=lambda m: m["watts"])
+            # the bound less what the two legs' own readings could be off by (noise_at): a kiln's legs at 3 kW
+            # agreeing to 0.996 split on 15 W of jitter without it
+            err = sum(self.phases[m["ph"]].noise_at(m["watts"]) / max(m["watts"], 1.0) for m in (lo, hi))
+            if min(ws) < max(EVENT_BALANCE, balance - err) * max(ws):
                 continue
             members.append(q)
             phases.add(q["ph"])
@@ -6337,6 +6376,10 @@ class Detector:
                                       max(m["surge"] for m in members), window_ok=len(members) == 1,
                                       legs=[(m["ph"], m["since"], m["watts"]) for m in members],
                                       at=[(m["ph"], m["since"]) for m in members])
+        if len(members) > 1 and cluster.count >= MIX_TEST_MIN:
+            ws = [abs(m["watts"]) for m in members]
+            self.leg_ratios.append(min(ws) / max(ws) if max(ws) > 0 else 1.0)
+            del self.leg_ratios[:-LEG_RATIOS_KEPT]
         conf, self.placement_conf = self.placement_conf, None
         win, self.placement_window = self.placement_window, None
         step, self.placement_step = self.placement_step, None
@@ -8122,7 +8165,7 @@ class Detector:
                 "co_run": {k: _trim(v, 3) for k, v in self.co_run.items()},
                 "run_time": {str(k): _trim(v, 1) for k, v in self.run_time.items()},
                 "fall_n": {str(k): _trim(v, 3) for k, v in self.fall_n.items()},
-                "order_span": self.order_span, "order_clock": self.order_clock, "order_faded": self.order_faded,
+                "order_span": self.order_span, "leg_ratios": [_trim(x, 3) for x in self.leg_ratios], "order_clock": self.order_clock, "order_faded": self.order_faded,
                 # rises still in their event window - a pass's end no longer forms them
                 "pending_rises": [[m["ph"], i, m["since"], m["watts"], m["var"], m["surge"]] for m in self._pending
                                   for i, o in enumerate(self.phases[m["ph"]].open_edges if m["ph"] in self.phases else [])
@@ -8187,6 +8230,7 @@ class Detector:
         det.run_time = {int(k): float(v) for k, v in (d.get("run_time") or {}).items()}
         det.fall_n = {int(k): float(v) for k, v in (d.get("fall_n") or {}).items()}
         det.order_span = float(d.get("order_span") or 0.0)
+        det.leg_ratios = [float(x) for x in d.get("leg_ratios") or []]
         det.order_clock, det.order_faded = d.get("order_clock"), d.get("order_faded")
         for ph, i, since, watts, var, surge in d.get("pending_rises") or []:
             opens = det.phases[ph].open_edges if ph in det.phases else []
@@ -8538,6 +8582,10 @@ class Fleet:
         self._sync_views()
         for name, rows_by_phase in sub_samples.items():
             self._keep_rows(name, rows_by_phase, end)
+            # (INS-41, the owner, 2026-12-10) a meter's 0 W is its loads off - also for one other meters hang
+            # under, whose detector is stepped as a view's main, never as a meter's reading (Hiša, with Blaž's
+            # PC's plug under it). Conservation: Fleet._shared_reading.
+            self.subs[name].zero_is_off = True
         self._keep_rows("", main_samples or {}, end)        # the grid's own, as a meter's
         events, numbers = self._signal_events()
         signals = (events, {n: [t for t, _ in evs] for n, evs in events.items()}, numbers)
@@ -8744,12 +8792,14 @@ class Fleet:
                 name, f = units[best[3]]
                 ts, ph, w = streams[name][at_[name]]
                 at_[name] += 1
+                self._shared_reading(name, f.main, ph, w)
                 f.main.step(ts, ph, w)
                 self._dues.pop(name, None)
             elif cls == 0:
                 ts, name, ph, w = meters[isub]
                 isub += 1
                 self.subs[name].zero_is_off = True
+                self._shared_reading(name, self.subs[name], ph, w)
                 self.subs[name].step(ts, ph, w)
                 self._dues.pop(name, None)
             elif rank <= 1:
@@ -9655,6 +9705,26 @@ class Fleet:
 
     def _meter_single(self, name: str) -> bool:
         return self.holds_one_device(name)
+
+    def _shared_reading(self, name: str, det: "Detector", ph: str, w: float) -> None:
+        """(INS-41, the owner, 2026-12-10) A meter that holds several devices by
+        structure or declaration - one others hang under, or declared so - is,
+        like the grid, a reading many loads share: until it exports it cannot
+        draw less than nothing, and runs it carries can end unseen (floor_zero:
+        _unseen_stop, the 0.5 rule) - Hiša kept 40 runs over 3 h, 15.6 kWh, open
+        until its floor at night (12-03..10). Decided per reading, and the first
+        export sticks, so a pass's length cannot change it: taken per pass from
+        its rows, slicing Home's replay hourly moved 17,208 sessions. A guessed
+        one-device meter is left as it is (the office PC's plug, R6, 2026-10-03)."""
+        if name in self.single:
+            if self.single[name]:
+                return
+        elif not any(p == name for p in self.parents.values()):
+            return
+        st = det.phases.get(ph)
+        if st is not None:
+            st.exported = st.exported or w < -EXPORT_FLOOR_W
+            st.floor_zero = not st.exported
 
     def holds_one_device(self, name: str) -> bool:
         """Does this meter hold ONE device, as the user answered - or, where

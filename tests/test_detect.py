@@ -328,24 +328,59 @@ def test_a_fall_is_scored_against_what_the_run_draws_after_its_held_drops():
     assert st.held_drops == [] and st.open_edges == []
 
 
-def test_a_single_phase_fall_never_ends_a_leg_of_a_three_phase_run():
+def test_a_single_phase_fall_ends_a_leg_only_of_a_load_not_known_to_stop_on_all_its_phases():
     """Home's EVBox (11 Oct 08:12): its A leg of 1,671 W open, a 1,751 W load
-    on A for 29 s - the fall on A alone ends that load, never the charger's leg;
-    a fall on all three phases ends it (the owner, 2026-10-29)."""
+    on A for 29 s - once the charger has a partner stop on all three phases,
+    the fall on A alone ends that load, never the charger's leg, and a fall on
+    all three ends it (the owner, 2026-10-29). Without that evidence a fall on
+    one phase ends that phase's leg (INS-41, the owner, 2026-12-10): Hiša's
+    B element, merged with a C element into one B+C start, stayed open 12 h."""
+    edges = lambda: [D.StepGroup(id=5, phase="abc", up=True, watts=5300.0), D.StepGroup(id=6, phase="a", up=True, watts=1780.0),
+                     D.StepGroup(id=9, phase="a", up=False, watts=1750.0), D.StepGroup(id=10, phase="abc", up=False, watts=5300.0)]
     det, st = _scoring_phase((0.0, 1671.0, 5), (630.0, 1782.0, 6))
-    det.edges = [D.StepGroup(id=5, phase="abc", up=True, watts=5300.0), D.StepGroup(id=6, phase="a", up=True, watts=1780.0),
-                 D.StepGroup(id=9, phase="a", up=False, watts=1750.0), D.StepGroup(id=10, phase="abc", up=False, watts=5300.0)]
-    _evidence(det, 5, 9, 600.0)                       # a partner by order, as the charger's long runs made it
+    det.edges = edges()
+    _evidence(det, 5, 10, 600.0)                      # the charger stops on all three, as its long runs showed
     st.stop_cluster = 9
     closed = st._pair(T0 + 660.0, 1751.0, None, 300.0 + 1671.0)
     assert [x.start for x in closed] == [T0 + 630.0], closed
     det, st = _scoring_phase((0.0, 1671.0, 5))
-    det.edges = [D.StepGroup(id=5, phase="abc", up=True, watts=5300.0), D.StepGroup(id=9, phase="a", up=False, watts=1750.0),
-                 D.StepGroup(id=10, phase="abc", up=False, watts=5300.0)]
+    det.edges = edges()
+    _evidence(det, 5, 10, 600.0)
     st.stop_cluster = 9
     assert st._pair(T0 + 3000.0, 1671.0, None, 300.0) == [] and len(st.open_edges) == 1
     st.held_drops, st.stop_cluster = [], 10
     assert len(st._pair(T0 + 3000.0, 1671.0, None, 300.0)) == 1 and st.open_edges == []
+    det, st = _scoring_phase((0.0, 1671.0, 5))
+    det.edges = edges()                               # no all-phase stop learned: the one-phase fall ends the leg
+    st.stop_cluster = 9
+    assert len(st._pair(T0 + 3000.0, 1671.0, None, 300.0)) == 1 and st.open_edges == []
+
+
+def test_a_multi_device_meter_is_held_to_what_it_reads_as_the_grid_is():
+    """INS-41 (the owner, 2026-12-10): Hiša's 3EM holds many loads and never
+    exports, so its runs it cannot carry end unseen as the grid's do
+    (floor_zero); one that has exported once is left alone for good, and a plug
+    declared one device keeps its own rule (R6)."""
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+    rows = {"a": [(day0 + k * 10.0, 400.0) for k in range(200)]}
+    once = {"a": [(t, -300.0 if k == 50 else w) for k, (t, w) in enumerate(rows["a"])]}
+    f = D.Fleet()
+    f.single = {"Plug": True, "Hisa": False, "Pv": False}
+    f.process({"a": [(day0 + 5.0, 900.0), (day0 + 1995.0, 900.0)]}, {"Hisa": rows, "Plug": rows, "Pv": once},
+              now_ts=day0 + 2000.0)
+    assert f.subs["Hisa"].phases["a"].floor_zero is True and f.subs["Hisa"].zero_is_off is True
+    assert f.subs["Plug"].phases["a"].floor_zero is False
+    assert f.subs["Pv"].phases["a"].floor_zero is False and f.subs["Pv"].phases["a"].exported is True
+
+
+def test_legs_must_be_as_balanced_as_the_meters_own_multi_phase_loads():
+    """INS-41: two rises 3 s apart, 1,207 W on C and 2,142 W on B (0.56), were
+    one B+C start at Hiša, whose kiln's legs read 0.96-0.97. Until the meter has
+    shown its own multi-phase loads, EVENT_BALANCE alone."""
+    det = D.Detector()
+    assert det.leg_balance() == D.EVENT_BALANCE
+    det.leg_ratios = [0.95, 0.96, 0.97, 0.98] * 5
+    assert 0.56 < det.leg_balance() < 0.95
 
 
 def _second_rise_phase(declared):
