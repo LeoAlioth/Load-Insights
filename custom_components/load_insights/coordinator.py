@@ -196,6 +196,8 @@ class InsightsCoordinator(DataUpdateCoordinator):
         self._ledgers: Optional[Dict[str, Ledger]] = None
         self._capacity_kwh: Optional[float] = None  # the capacity sensor's last good reading
         self._plan_last: Dict[str, dict] = {}       # each planning sensor's last complete reading
+        self._plan_inputs: Optional[tuple] = None   # the last refresh's planning inputs, for async_replan
+        self.options_seen: dict = {}                # the options the entry runs on (__init__._async_options_changed)
         # a room's hourly rows (insights/roommodel.py merge_hours): the recorder keeps a thermostat's
         # attributes for about ten days, the room model wants a season
         self._room_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.roomrows")
@@ -471,7 +473,8 @@ class InsightsCoordinator(DataUpdateCoordinator):
                               site.battery_capacity_kwh, topology=topology),
         )
         try:
-            plan = self._plan(site, now, cons_fc, device_fc, pv, pv_raw, soc, opts)
+            self._plan_inputs = (site, now, cons_fc, device_fc, pv, pv_raw, soc)
+            plan = self._plan(*self._plan_inputs, opts)
         except Exception:  # noqa: BLE001 - the last readings stand, the forecasts go on
             _LOGGER.exception("SOC planning failed; keeping its last readings")
             plan = dict(self._plan_last)
@@ -733,6 +736,21 @@ class InsightsCoordinator(DataUpdateCoordinator):
             if t is not None and it.get("humidity") is not None:
                 out[floor_hour(dt_util.as_local(t)).timestamp()] = float(it["humidity"])
         return out
+
+    @callback
+    def async_replan(self) -> None:
+        """Only the SOC planning again, on the last refresh's inputs and the options as they are
+        now: a planning slider moved (number.py). Writes the listeners without touching the
+        refresh schedule, so a slider dragged often cannot postpone the next refresh."""
+        if self.data is None or self._plan_inputs is None:
+            return
+        try:
+            plan = self._plan(*self._plan_inputs, self.config_entry.options)
+        except Exception:  # noqa: BLE001 - the last readings stand
+            _LOGGER.exception("SOC planning failed; keeping its last readings")
+            return
+        self.data = replace(self.data, plan=plan)
+        self.async_update_listeners()
 
     def _plan(self, site: SiteModel, now: datetime, cons_fc: Forecast, device_fc: Dict[str, Forecast],
               pv: Dict[float, float], pv_raw: Dict[float, float], soc: Optional[float],

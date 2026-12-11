@@ -169,6 +169,17 @@
             "reset_detection": {
                 "name": "Reset load detection"
             }
+        },
+        "number": {
+            "plan_full_soc": {
+                "name": "Full SOC"
+            },
+            "plan_top_buffer": {
+                "name": "Top buffer"
+            },
+            "plan_minimum_floor": {
+                "name": "Minimum SOC floor"
+            }
         }
     },
     "options": {

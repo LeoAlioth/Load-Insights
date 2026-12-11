@@ -27,6 +27,9 @@ from .const import (
     SERVICE_NAME_LOAD,
     SERVICE_PROFILE_PASSES,
     SERVICE_RESET_DETECTION,
+    CONF_PLAN_FULL_SOC,
+    CONF_PLAN_MINIMUM_FLOOR,
+    CONF_PLAN_TARGET_MARGIN,
 )
 from .coordinator import InsightsCoordinator
 from .detection import DetectionRunner, RuntimeData, area_id, loaded, runner_of
@@ -40,7 +43,9 @@ _LOGGER = logging.getLogger(__name__)
 # how long renamed entities are gathered before they are followed
 RENAME_SETTLE_S = 5.0
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON, Platform.NUMBER]
+# options a planning slider moves (number.py): a change to these alone re-plans, never reloads
+PLAN_LIVE_KEYS = frozenset({CONF_PLAN_FULL_SOC, CONF_PLAN_MINIMUM_FLOOR, CONF_PLAN_TARGET_MARGIN})
 
 
 def _loaded(hass: HomeAssistant) -> ConfigEntry | None:
@@ -299,6 +304,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     entry.runtime_data = RuntimeData(coordinator, detection, site_device.id)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.options_seen = dict(entry.options)
     entry.async_on_unload(entry.add_update_listener(_async_options_changed))
     _prune_empty_devices(hass, entry)
     # The first forecast reads weeks of statistics and fits every device, and
@@ -353,7 +359,16 @@ async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEnt
 
 
 async def _async_options_changed(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """A changed input is a different model: reload rather than patch."""
+    """A changed input is a different model: reload rather than patch - except a change to the
+    planning sliders' options alone (PLAN_LIVE_KEYS), which only re-plans: a slider must not restart
+    the detector each time it moves (the owner, 2026-12-11)."""
+    coordinator = entry.runtime_data.coordinator
+    old, new = coordinator.options_seen, dict(entry.options)
+    changed = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
+    coordinator.options_seen = new
+    if changed and changed <= PLAN_LIVE_KEYS:
+        coordinator.async_replan()
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 

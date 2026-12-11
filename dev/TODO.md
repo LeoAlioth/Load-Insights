@@ -74,3 +74,4 @@ Every entry here carries **Check on:** the date (or the event) its live check is
 - **Pair / signature rename** (sl, 2026-11-04): the assistant renamed the Slovenian terms to "par" (pair) and "podpis" (signature) wherever the strings use them.
 - **Adopt keeps both names** (sl, 2026-12-02, INS-22): the naming menu's `naming_adopt` *Daj mu tudi ime {was}* and its description *Oba vnosa nosita ime, dve vedenji ene naprave: ...*.
 - **Room model sensor** (sl, 2026-12-02, INS-24): `entity.sensor.device_room_model` *Pričakovana energija danes* (en *Expected energy today*).
+- **SOC planning sliders** (sl, 2026-12-11): `entity.number.plan_full_soc` *Polna baterija*, `plan_top_buffer` *Zgornja rezerva*, `plan_minimum_floor` *Spodnja meja minimuma* (the options page's own labels without "(%)").

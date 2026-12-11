@@ -169,6 +169,17 @@
             "reset_detection": {
                 "name": "Ponastavi zaznavanje porabe"
             }
+        },
+        "number": {
+            "plan_full_soc": {
+                "name": "Polna baterija"
+            },
+            "plan_top_buffer": {
+                "name": "Zgornja rezerva"
+            },
+            "plan_minimum_floor": {
+                "name": "Spodnja meja minimuma"
+            }
         }
     },
     "options": {
