@@ -1,5 +1,16 @@
 # Load Insights
 
+> **Load Insights is now part of [Load Juggler](https://github.com/LeoAlioth/Load-Juggler) (3.0.0).** This repository
+> gets no new features. Its load detection and forecasts are the *Load detection* and *Forecasts* parts of Load Juggler's
+> hub, and each works without load control.
+>
+> - **Using Load Juggler too:** take a full backup, update Load Juggler and restart once. Your Load Insights settings,
+>   entities, history and learned loads move over by themselves; then remove Load Insights through the Marketplace.
+> - **Using only Load Insights:** install Load Juggler, update Load Insights to its last release (0.6.0) and restart; it
+>   hands your settings over.
+>
+> Details are in Load Juggler's 3.0.0 release notes.
+
 Consumption forecasts and appliance detection for Home Assistant, from what the **Energy dashboard already knows**. It
 finds the individual loads in your whole-house meter readings (no training phase, no labelling), forecasts what the site
 will use, and plans the battery around it. Companion to [Load Juggler](https://github.com/LeoAlioth/Load-Juggler), which
