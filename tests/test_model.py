@@ -162,7 +162,7 @@ def test_load_juggler_carries_this_module_verbatim():
     checked out beside this one, as in CI."""
     mine = Path(model.__file__)
     copy = (Path(__file__).resolve().parents[2]
-            / "Dynamic_OCPP_EVSE/custom_components/dynamic_ocpp_evse/energy_prefs.py")
+            / "Load_Juggler/custom_components/dynamic_ocpp_evse/energy_prefs.py")
     if copy.exists():
         assert copy.read_bytes() == mine.read_bytes(), f"{copy} differs from {mine}: copy it over"
 

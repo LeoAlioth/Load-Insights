@@ -1,7 +1,7 @@
 """A deleted entry takes its own Energy dashboard entries off, never the owner's, and drops its store (Sean's site,
 2026-12-07: "Hladilnik 3?" and "Neznano A 1.3 kW" were stranded there by a deleted entry).
 
-    ../Dynamic_OCPP_EVSE/.venv/bin/python tests/ha/test_remove_entry_dashboard.py
+    ../Load_Juggler/.venv/bin/python tests/ha/test_remove_entry_dashboard.py
 """
 import asyncio
 import sys

@@ -4,7 +4,7 @@ meter (export positive) on the inverter's device; with no inverter entered the h
 -221 / -224 / -288 W at noon. The M1's phase powers must never stand in for the array (insights/solar.array_rows).
 
 Needs Home Assistant installed (detection.py imports it); run with Load Juggler's venv:
-    ../Dynamic_OCPP_EVSE/.venv/bin/python tests/ha/test_dashboard_solar_house.py
+    ../Load_Juggler/.venv/bin/python tests/ha/test_dashboard_solar_house.py
 """
 import sys
 from pathlib import Path

@@ -6,7 +6,7 @@ a window a second from the stream, ingest and advance every second and settle ev
 does. The stored libraries must be the same.
 
 Needs Home Assistant installed (detection.py imports it); run with Load Juggler's venv:
-    ../Dynamic_OCPP_EVSE/.venv/bin/python tests/ha/test_stream_windows.py
+    ../Load_Juggler/.venv/bin/python tests/ha/test_stream_windows.py
 """
 import json
 import math

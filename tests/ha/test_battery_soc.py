@@ -1,7 +1,7 @@
 """The battery SOC the refresh plans with: live sensor, else the last recorded hourly mean.
 
 Needs Home Assistant installed; run with Load Juggler's venv:
-    ../Dynamic_OCPP_EVSE/.venv/bin/python tests/ha/test_battery_soc.py
+    ../Load_Juggler/.venv/bin/python tests/ha/test_battery_soc.py
 """
 import sys
 from pathlib import Path

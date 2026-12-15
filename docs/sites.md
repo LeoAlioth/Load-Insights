@@ -156,4 +156,4 @@ Consequence for Load Insights: a step below ~5 % of a loaded Shelly channel's le
 
 ## Remote user site
 
-The remote user site (the third site) is described in Dynamic_OCPP_EVSE docs/live-sites.md. Load Insights has run there as a third data set since 2026-10-03; releases go there only when the owner says so (see the root AGENTS.md).
+The remote user site (the third site) is described in Load_Juggler docs/live-sites.md. Load Insights has run there as a third data set since 2026-10-03; releases go there only when the owner says so (see the root AGENTS.md).

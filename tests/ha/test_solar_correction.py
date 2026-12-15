@@ -1,7 +1,7 @@
 """The corrected solar forecast in the coordinator (docs/specs/2026-12-02-corrected-solar-forecast.md).
 
 Needs Home Assistant installed; run with Load Juggler's venv:
-    ../Dynamic_OCPP_EVSE/.venv/bin/python tests/ha/test_solar_correction.py
+    ../Load_Juggler/.venv/bin/python tests/ha/test_solar_correction.py
 """
 import asyncio
 import sys

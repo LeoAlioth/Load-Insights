@@ -2,7 +2,7 @@
 new keys with their entity ids renamed (so the recorder keeps their history), "Not in the
 house forecast" moves into "Left out of Max SOC", and chargers are ticked there once.
 
-../Dynamic_OCPP_EVSE/.venv/bin/python tests/ha/test_plan_migration.py"""
+../Load_Juggler/.venv/bin/python tests/ha/test_plan_migration.py"""
 import sys
 from pathlib import Path
 from types import SimpleNamespace

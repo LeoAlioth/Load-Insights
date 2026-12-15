@@ -4,7 +4,7 @@ query an input gave: switches, numbers and settings, a climate read by its attri
 
 Needs Home Assistant installed (detection.py imports it), so it lives outside the pure tier's tests/test_*.py:
 run it with an environment that has it, e.g. Load Juggler's venv:
-    ../Dynamic_OCPP_EVSE/.venv/bin/python tests/ha/test_input_batch.py
+    ../Load_Juggler/.venv/bin/python tests/ha/test_input_batch.py
 """
 import asyncio
 import sys
