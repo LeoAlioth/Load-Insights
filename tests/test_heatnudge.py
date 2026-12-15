@@ -362,5 +362,49 @@ def test_the_forecast_reads_the_corrected_pair_INS20():
     assert src.index("heatnudge.corrected_series") < src.index("fit = lambda rows, signals")
 
 
+def test_a_weather_entity_alone_is_its_own_past():
+    """Dom (2026-11-13): a weather entity and no outdoor sensor. The weather entity's recorded temperature is the
+    history, every hour "reference" and nothing shifted (no bias to learn), its forecast the future; a day of it
+    counts as corrected. The coordinator takes this path, and the repair is left for a sensor with no weather entity."""
+    cur = NOW - NOW % 3600
+    fc = {cur + 3600 * i: 9.0 for i in range(6)}
+    _, ref = pairs_for(ref_wave, ref_wave)
+    hist, fcc, basis, bias = H.corrected_series({}, ref, fc, NOW, NIGHT)
+    assert hist == {k: v for k, v in ref.items() if k < cur} and fcc == fc and not bias["learned"]
+    assert set(H.series_basis(bias, basis)["hours"]) == {"reference", "forecast"}
+    assert H.day_basis([basis[k] for k in sorted(hist)[:24]]) == "corrected"
+    src = (BASE / "coordinator.py").read_text(encoding="utf-8")
+    assert "if weather_entity and (temps_hist or not temp_entity):" in src
+    assert "if reference and not heat_devices:" in src          # its observations kept, so its past grows past ~10 days
+    rep = (BASE / "repairs.py").read_text(encoding="utf-8")
+    assert "half = bool(data.temperature_entity) and not data.weather_entity" in rep
+
+
+def test_the_room_model_forecast_gets_the_station_offset_once():
+    fc = {10.0: 4.0, 11.0: 5.0}
+    learned = {"learned": True, "offset": 1.28, "trusted": list(range(24))}        # trusted everywhere: forecast not yet shifted
+    assert H.station_forecast(fc, learned) == {10.0: 5.28, 11.0: 6.28}
+    shifted = {"learned": True, "offset": 1.28, "trusted": [0, 1, 2]}              # corrected_series already added it
+    assert H.station_forecast(fc, shifted) == fc
+    assert H.station_forecast(fc, {"learned": False, "offset": 0.0, "trusted": []}) == fc
+    assert H.station_forecast(fc, None) == fc
+
+
+def test_a_scored_day_is_not_downgraded_once_its_activity_history_is_gone():
+    """Andrej (2026-12-14): the activity entity's states last ~10 days, so every re-score of an older day came
+    back "modelled" and replaced its activity card - the scorecard never held more than 10 scored days."""
+    act = {"basis": "activity", "gap": 2.0}
+    mod = {"basis": "modelled", "gap": 0.5}
+    assert H.keep_scored(act, mod) is act
+    assert H.keep_scored({"basis": "measured"}, mod)["basis"] == "measured"
+    assert H.keep_scored(None, mod) is mod                          # a new day is stored as it comes
+    assert H.keep_scored(mod, act) is act                           # an upgrade always wins
+    newer = {"basis": "activity", "gap": 2.5}
+    assert H.keep_scored(act, newer) is newer                       # same basis: the fresh score
+    assert H.keep_scored(mod, {"basis": "modelled", "gap": 0.7})["gap"] == 0.7
+    src = (BASE / "coordinator.py").read_text(encoding="utf-8")
+    assert "heatnudge.keep_scored(card_days.get(d.isoformat()), card)" in src
+
+
 if __name__ == "__main__":
     run_main(globals())

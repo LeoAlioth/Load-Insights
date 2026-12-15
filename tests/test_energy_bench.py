@@ -15,6 +15,23 @@ def test_check():
     energy_bench.check()
 
 
+def test_scoring_by_signature_pools_a_signatures_pairs():
+    """BY=signature (INS-36): two pairs of one signature, each holding 40 % of the boiler's energy - one
+    mostly the boiler's, one mostly the pump's - are owned pair by pair (40 % captured) and as one signature
+    (80 %). (The plan's "by pair neither owns it" cannot be built: ownership is half a pair's energy, and
+    two pairs each under half pool to under half.)"""
+    per_pair = {1: {"total": 4500.0, "n": 10, "Boiler": 4000.0},
+                2: {"total": 8200.0, "n": 12, "Boiler": 4000.0, "Pump": 4200.0}}
+    truth = {"Boiler": 10000.0, "Pump": 5000.0}
+    by_pair, _ = energy_bench._table(per_pair, truth, {}, ["Boiler", "Pump"])
+    assert round(by_pair["loads"]["Boiler"]["capture"], 2) == 0.4
+    by_sig = energy_bench._pool(per_pair, {1: "@7", 2: "@7"}.get)
+    assert by_sig == {"@7": {"total": 12700.0, "n": 22, "Boiler": 8000.0, "Pump": 4200.0}}
+    tab, owner = energy_bench._table(by_sig, truth, {}, ["Boiler", "Pump"])
+    assert round(tab["loads"]["Boiler"]["capture"], 2) == 0.8 and owner == {"@7": "Boiler"}
+    assert tab["loads"]["Pump"]["capture"] == 0.0
+
+
 def test_a_readings_reactive_power_comes_from_its_own_device_first():
     """As production derives it for every meter's channel (the unify audit,
     2026-10-03): a 3EM read as a main meter - Home's Hiša - its apparent

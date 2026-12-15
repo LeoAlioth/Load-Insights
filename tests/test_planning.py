@@ -188,6 +188,113 @@ def test_plan_all_gives_three_readings_and_holds_nothing_back_when_complete():
 
 
 
+
+def test_the_minimum_cap_holds_it_to_100_or_the_target_and_keeps_the_raw_value():
+    """Dom, 2026-11-16: a 172.4 kWh dip on a 20 kWh pack over a 10 % floor is
+    10 + 862 = 872 % raw."""
+    raw = round(10 + 172.4 / 20 * 100)
+    assert raw == 872
+    assert PL.capped_minimum(raw, None) == (100, "100")             # no target: capped at 100
+    assert PL.capped_minimum(raw, 100) == (100, "100")
+    assert PL.capped_minimum(raw, 64) == (64, "target")             # the target leaves room for the sun
+    assert PL.capped_minimum(raw, -5) == (0, "target")              # a raw target under 0 caps at 0
+    assert PL.capped_minimum(10, 64) == (10, None)                  # the floor alone: nothing to cap
+    assert PL.capped_minimum(-3, 64) == (0, "0")
+
+
+def test_plan_all_caps_the_minimum_only_with_the_option_and_says_by_what():
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "hold_above_minimum": True,
+           "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
+    use = {k: 2.0 for k in KEYS}                                     # a dull week: 48 kWh a day against little sun
+    off = PL.plan_all(NOW, use, day_sun(1.0), 20.0, 50.0, 100.0, cfg)
+    assert off["minimum"]["value"] == 100                            # a percentage, held to 0-100
+    assert off["minimum"]["attributes"]["raw_value"] > 100           # the raw dip kept beside it
+    on = PL.plan_all(NOW, use, day_sun(1.0), 20.0, 50.0, 100.0, {**cfg, "minimum_cap": True})
+    assert on["minimum"]["value"] == 100 and on["minimum"]["attributes"]["capped_by"] == "100"
+    assert on["minimum"]["attributes"]["raw_value"] == off["minimum"]["attributes"]["raw_value"]
+    assert on["target"]["attributes"]["raw_value"] == off["target"]["attributes"]["raw_value"]
+    assert on["excess"] == off["excess"]
+    # a sunny week on a big pack: target 70, the minimum is the floor alone, nothing capped
+    sunny = PL.plan_all(NOW, {k: 0.5 for k in KEYS}, day_sun(3.0), 50.0, 50.0, 100.0, {**cfg, "minimum_cap": True})
+    assert sunny["target"]["value"] == 70
+    assert sunny["minimum"]["value"] == 10 and sunny["minimum"]["attributes"]["capped_by"] is None
+    # the sun outruns a small pack: the raw target is below 0, so the minimum is held at 0 by it
+    small = PL.plan_all(NOW, {k: 0.2 for k in KEYS}, day_sun(3.0), 20.0, 50.0, 100.0, {**cfg, "minimum_cap": True})
+    assert small["target"]["attributes"]["raw_value"] < 0
+    assert (small["minimum"]["value"], small["minimum"]["attributes"]["capped_by"]) == (0, "target")
+    assert small["target"]["value"] == 0                             # held at the minimum
+
+
+def test_the_target_is_held_above_the_minimum_by_the_offset():
+    """Kozolec, 2026-12-06: target 11 (a sunny week ahead) under minimum 16 (the night's dip)."""
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "hold_above_minimum": True,
+           "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
+    use, sun = {k: 0.2 for k in KEYS}, day_sun(3.0)
+    raw = PL.plan_all(NOW, use, sun, 20.0, 50.0, 100.0, cfg)
+    t, m = raw["target"], raw["minimum"]["value"]
+    assert t["attributes"]["raw_value"] < m and t["value"] == m and t["attributes"]["held_by_minimum"]
+    held = PL.plan_all(NOW, use, sun, 20.0, 50.0, 100.0, {**cfg, "target_offset": 5})
+    assert held["target"]["value"] == m + 5
+    # a target already above the minimum + offset is left alone
+    sunny = PL.plan_all(NOW, {k: 0.5 for k in KEYS}, sun, 50.0, 50.0, 100.0, {**cfg, "target_offset": 5})
+    assert sunny["target"]["value"] == 70 and not sunny["target"]["attributes"]["held_by_minimum"]
+
+
+def test_the_margin_leaves_more_room_and_the_target_stays_within_0_100():
+    """Sean's site, 2026-12-07: the slots follow the target, 10 points below the forecast's room."""
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "hold_above_minimum": True, "target_offset": 5,
+           "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
+    use, sun = {k: 0.5 for k in KEYS}, day_sun(3.0)
+    t = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, {**cfg, "target_margin": 10})["target"]
+    assert t["value"] == 60 and t["attributes"]["top_buffer"] == 10
+    # a dull week: the minimum holds the target far above 100 - it is kept at 100
+    dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, {**cfg, "target_margin": 10})
+    assert dull["target"]["value"] == 100 and dull["minimum"]["attributes"]["raw_value"] > 100
+
+
+def test_the_max_soc_keeps_room_only_for_the_surplus_above_the_export_limit():
+    """2026-12-11 (the owner): a site that may export needs room in the pack only
+    for what the sun makes above its use and the export limit. One flat day from
+    10:00: surpluses 1.3 1.9 2.5 1.9 1.3 0.7 0.1 kWh peak S at 9.7 kWh; with
+    1 kW leaving by the grid 0.3 0.9 1.5 0.9 0.3, 3.9 kWh."""
+    flat = ((1e9, 0), (1e9, 0))
+    cfg = {"days": 1, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 0,
+           "weights": {n: flat for n in ("target", "minimum", "excess")}}
+    use, sun = {k: 0.5 for k in KEYS}, day_sun(3.0)
+    none = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, cfg)["target"]
+    some = PL.plan_all(NOW, use, sun, 50.0, 50.0, 100.0, {**cfg, "export_limit": 1.0})["target"]
+    assert none["value"] == round(100 - 9.7 / 50 * 100) == 81
+    assert some["value"] == round(100 - 3.9 / 50 * 100) == 92 and some["attributes"]["export_limit_kw"] == 1.0
+
+
+def test_each_number_can_leave_its_own_loads_out_of_the_house_forecast():
+    """2026-12-11 (the owner): a charger left out of the Max SOC only - the
+    minimum still plans on the whole house."""
+    flat = ((1e9, 0), (1e9, 0))
+    cfg = {"days": 1, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 0,
+           "weights": {n: flat for n in ("target", "minimum", "excess")}}
+    house, without = {k: 1.0 for k in KEYS}, {k: 0.5 for k in KEYS}
+    sun = day_sun(3.0)
+    both = PL.plan_all(NOW, house, sun, 50.0, 50.0, 100.0, cfg)
+    split = PL.plan_all(NOW, house, sun, 50.0, 50.0, 100.0, cfg, use_for={"target": without})
+    assert split["minimum"] == both["minimum"]
+    assert split["target"]["value"] < both["target"]["value"]
+
+
+def test_a_grid_tied_site_holds_the_target_above_the_floor_not_the_minimum():
+    """Sean's site, 2026-12-07: the grid carries the dull week, so the dip must not fill the pack."""
+    cfg = {"days": 5, "production_scale": 1.0, "consumption_scale": 1.0, "floor": 10, "target_offset": 5,
+           "target_margin": 10, "hold_above_minimum": False,
+           "weights": {"target": ((24, 0.9), (24, 0.9)), "minimum": ((48, 0.5), (48, 0.5)), "excess": ((24, 0), (24, 0))}}
+    dull = PL.plan_all(NOW, {k: 3.0 for k in KEYS}, day_sun(0.1), 5.0, 50.0, 100.0, cfg)
+    t = dull["target"]
+    assert dull["minimum"]["value"] == 100 and dull["minimum"]["attributes"]["raw_value"] > 100
+    assert t["value"] == t["attributes"]["raw_value"] < 100
+    assert t["attributes"]["held_by"] is None and not t["attributes"]["held_by_minimum"]
+    # a sunny week: room for more than the pack - held at floor + offset
+    sunny = PL.plan_all(NOW, {k: 0.2 for k in KEYS}, day_sun(30.0), 10.0, 50.0, 100.0, cfg)["target"]
+    assert sunny["value"] == 15 and sunny["attributes"]["held_by"] == "floor"
+
 def test_the_absorption_rate_is_what_the_full_hours_pull():
     full = [(NOW + timedelta(hours=h), 1.9) for h in range(8)]          # a 1.9 kW element, eight full hours
     ends = [(NOW + timedelta(hours=100 + h), 0.4) for h in range(4)]    # part hours at the ends of runs

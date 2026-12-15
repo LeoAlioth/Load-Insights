@@ -199,6 +199,152 @@ def test_facts_of_reads_a_pair():
     assert A.recognise(f).kind == A.HEATER_KIND
 
 
+# ---------------------------------------------------------------- joining a fragment to a named fridge (INS-22)
+def andrejs_fridge(**kw):
+    """Andrej's fridge (export #72), named: 72 W, 7.5 min every 21 min."""
+    return fridge(**{"ref": ("", 72), "watts": 72.0, "duration_s": 450.0, "interval_s": 1260.0, "count": 106,
+                     "span_days": 9.2, "evidence": 0.81, "hour_wh": NIGHT, "power_mad": 1.5, "noise": 5.0,
+                     "named": "Hladilnik", **kw})
+
+
+def piece(**kw):
+    """Andrej's #89: 69 W, 8 min, 11 runs, under the naming bar."""
+    return fridge(**{"ref": ("", 89), "watts": 69.0, "duration_s": 491.0, "interval_s": 70000.0, "count": 11,
+                     "span_days": 8.9, "evidence": 0.6, "day_wh": [8, 0, 23, 0, 8, 34, 24], **kw})
+
+
+# One compressor, 7.5 min every 21 min; the piece holds every tenth run (11), the fridge's signature the rest:
+# the piece's runs sit in the slots the fridge's own runs leave open, a whole rest from the runs either side.
+IN_THE_GAPS = [(k * 1260.0 + 10.0, k * 1260.0 + 440.0) for k in range(0, 110, 10)]
+FRIDGE_RUNS = [(k * 1260.0, k * 1260.0 + 450.0) for k in range(300) if k % 10 or k > 100]
+
+
+def test_a_fragment_of_a_named_fridge_joins_it():
+    f = piece()
+    assert A.join_target(f, [("Hladilnik", andrejs_fridge())], {"#89": IN_THE_GAPS, "Hladilnik": FRIDGE_RUNS}) \
+        == "Hladilnik"
+    # ...but not on fewer than JOIN_MIN_RUNS runs of it in the days the windows cover
+    assert A.join_target(f, [("Hladilnik", andrejs_fridge())], {"#89": IN_THE_GAPS[:9], "Hladilnik": FRIDGE_RUNS}) \
+        is None
+    # ...nor on another phase, nor a heating element, nor a load already named or metered
+    for g in (piece(phases="b"), piece(watts=1800.0, guess_kind=C.HEATER, guess_confidence=0.85, count=11,
+                                       evidence=0.9),
+              piece(named="Kettle"), piece(metered=True)):
+        assert A.join_target(g, [("Hladilnik", andrejs_fridge())], {"#89": IN_THE_GAPS, "Hladilnik": FRIDGE_RUNS}) \
+            is None
+
+
+def test_the_fridges_main_behaviour_joins_too():
+    """Andrej's #37 (71 W, 61 min, 551 Wh a day it runs - more than #72 and #8 together): the owner joined it by hand.
+    No energy test: a shared name only makes a family (the owner, 2026-12-02)."""
+    big = piece(ref=("", 37), watts=71.0, duration_s=3660.0, count=61, day_wh=[25, 55, 1137, 26, 88, 2423, 103])
+    assert A.join_target(big, [("Hladilnik", andrejs_fridge())], {"#37": IN_THE_GAPS, "Hladilnik": FRIDGE_RUNS}) \
+        == "Hladilnik"
+
+
+def test_a_fragment_that_ran_with_the_fridge_does_not_join():
+    together = IN_THE_GAPS[:-1] + [(FRIDGE_RUNS[200][0] + 100.0, FRIDGE_RUNS[200][0] + 580.0)]
+    assert A.overlaps(together, FRIDGE_RUNS) == 1 and A.overlaps(IN_THE_GAPS, FRIDGE_RUNS) == 0
+    assert A.join_target(piece(), [("Hladilnik", andrejs_fridge())], {"#89": together, "Hladilnik": FRIDGE_RUNS}) is None
+    # ...and "never with it" says nothing while the fridge itself hardly ran (Home's kitchen fridge on the bench)
+    assert A.join_target(piece(), [("Hladilnik", andrejs_fridge())], {"#89": IN_THE_GAPS, "Hladilnik": FRIDGE_RUNS[:9]}) \
+        is None
+
+
+def test_a_load_outside_the_fridges_own_spread_does_not_join():
+    """Andrej #929 (63 W) and #109 (53 W): outside the band, the fridge's own spread (3 x power_mad) or the
+    phase's noise, whichever is wider - no ceiling in % of its watts (10 / 15 / 20 % / none benched alike, 2026-12-02)."""
+    windows = {"#929": IN_THE_GAPS, "Hladilnik": FRIDGE_RUNS}
+    for w in (63.0, 53.0):
+        assert A.join_target(piece(ref=("", 929), watts=w), [("Hladilnik", andrejs_fridge())], windows) is None
+    wide = andrejs_fridge(power_mad=4.0)                         # a fridge that wanders: a band of 12 W
+    assert A.join_band(wide) == 12.0
+    assert A.join_target(piece(ref=("", 929), watts=63.0), [("Hladilnik", wide)], windows) == "Hladilnik"
+    assert A.join_band(andrejs_fridge(power_mad=None, noise=None)) == 0.0     # nothing known: nothing joins
+
+
+def test_a_fragment_matching_two_named_fridges_joins_neither():
+    """Kozolec: two fridges of about one size that rarely run at once - a piece that fits both is ambiguous."""
+    a = andrejs_fridge(ref=("", 1), watts=56.0, named="Fridge A")
+    b = andrejs_fridge(ref=("", 2), watts=60.0, named="Fridge B")
+    f = piece(watts=58.0)
+    windows = {"#89": IN_THE_GAPS, "Fridge A": FRIDGE_RUNS, "Fridge B": list(FRIDGE_RUNS)}   # the windows cannot tell
+    assert A.join_target(f, [("Fridge A", a), ("Fridge B", b)], windows) is None
+    assert A.join_target(f, [("Fridge A", a)], windows) == "Fridge A"
+    # two pairs of ONE name are one candidate, not two
+    assert A.join_target(f, [("Fridge A", a), ("Fridge A", andrejs_fridge(ref=("", 3), watts=57.0, named="Fridge A"))],
+                         windows) == "Fridge A"
+    # a fridge on another meter is not a candidate
+    assert A.join_target(f, [("Fridge A", andrejs_fridge(ref=("Mansarda", 1), watts=56.0, named="Fridge A"))],
+                         windows) is None
+
+
+def test_a_sparse_named_fridge_does_not_take_a_65_watt_piece():
+    """The bench's failing Home case (2026-12-02): the kitchen fridge named on a grid signature holding 0.16 of its
+    1.18 kWh - a few scattered runs in three days - took phase-C ~65 W pieces of 40-150 s (#1, #7819) that never ran
+    with it. Never overlapping is not enough: the named runs are no regular cycle, so nothing joins them."""
+    import random
+    rnd = random.Random(22)
+    day3 = 3 * 86400.0
+    named = sorted((t, t + 1100.0) for t in (rnd.uniform(0.0, day3) for _ in range(14)))
+    kitchen = fridge(ref=("", 589), phases="c", watts=60.0, power_mad=6.8, noise=37.0, named="Kitchen fridge")
+    short = []
+    while len(short) < 40:
+        t = rnd.uniform(named[0][1], named[-1][0])
+        w = (t, t + rnd.uniform(40.0, 150.0))
+        if not A.overlaps([w], named + short):
+            short.append(w)
+    p = fridge(ref=("", 1), phases="c", watts=65.0, duration_s=90.0, interval_s=4600.0, count=40, evidence=0.6)
+    windows = {"#1": short, "Kitchen fridge": named}
+    assert A.overlaps(short, named) == 0 and len(named) >= A.JOIN_MIN_RUNS          # the old rule's tests all pass
+    assert A.join_target(p, [("Kitchen fridge", kitchen)], windows) is None
+    # ...while the same piece in the missing cycles of a regular fridge joins it
+    regular = [(k * 3000.0, k * 3000.0 + 1100.0) for k in range(86) if k % 4 != 2]
+    slot = [(k * 3000.0 + 20.0, k * 3000.0 + 110.0) for k in range(86) if k % 4 == 2]
+    assert A.join_target(p, [("Kitchen fridge", kitchen)], {"#1": slot, "Kitchen fridge": regular}) == "Kitchen fridge"
+
+
+def test_one_compressor_runs_once_a_cycle_and_never_twice_at_once():
+    """The fridge's own runs: never overlapping one another (Kozolec's two fridges under one signature, 2026-12-03),
+    the piece in among them (not only before or after), and no more often than the cycles missing from them."""
+    assert A.one_compressor_beside(IN_THE_GAPS, FRIDGE_RUNS)
+    two = sorted(FRIDGE_RUNS + [(s + 200.0, e + 200.0) for s, e in FRIDGE_RUNS[:20]])     # a second unit ran with it
+    assert not A.one_compressor_beside(IN_THE_GAPS, two)
+    later = [(s + 400000.0, e + 400000.0) for s, e in IN_THE_GAPS]                       # after its last run
+    assert A.overlaps(later, FRIDGE_RUNS) == 0 and not A.one_compressor_beside(later, FRIDGE_RUNS)
+    # a load running in every gap, more often than the 10 cycles the fridge left open: not this compressor
+    every_gap = [(e + 100.0, e + 200.0) for _, e in FRIDGE_RUNS[:-1]]
+    assert A.overlaps(every_gap, FRIDGE_RUNS) == 0 and not A.one_compressor_beside(every_gap, FRIDGE_RUNS)
+    assert not A.one_compressor_beside(IN_THE_GAPS, FRIDGE_RUNS[:2])                     # too few to show a cycle
+
+
+def test_a_buried_fragment_is_not_joined():
+    """The owner took a join back: the tombstone wins, as for an auto-name."""
+    f = piece()
+    tombs = [A.Tombstone(A.FRIDGE_KIND, A.descriptor(f), "Hladilnik")]
+    windows = {"#89": IN_THE_GAPS, "Hladilnik": FRIDGE_RUNS}
+    assert A.join_target(f, [("Hladilnik", andrejs_fridge())], windows, tombs) is None
+
+
+def test_windows_left_out_skip_the_overlap_test():
+    """The bench's exports carry no run windows (Andrej's): None skips that test, and says so in the bench."""
+    assert A.join_target(piece(), [("Hladilnik", andrejs_fridge())], None) == "Hladilnik"
+
+
+def test_a_join_candidate_counts_days_like_a_name():
+    """The join goes through the same hysteresis: tick with the join's own judge."""
+    f = piece()
+    seen = {"#89": f}
+    judge = lambda g: "join:Hladilnik"                       # noqa: E731
+    c = A.tick({}, seen, "2026-12-01", judge)
+    c = A.tick(c, seen, "2026-12-02", judge)
+    assert not A.ready(c["#89"])
+    c = A.tick(c, seen, "2026-12-03", judge)
+    assert A.ready(c["#89"]) and c["#89"].kind == "join:Hladilnik"
+    c = A.tick(c, seen, "2026-12-04", lambda g: "join:Fridge B")          # another target starts again
+    assert c["#89"].days == ["2026-12-04"]
+
+
 # ---------------------------------------------------------------- the Energy dashboard
 class FakeManager:
     def __init__(self, devices):

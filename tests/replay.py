@@ -648,6 +648,8 @@ def run(args, transform=None, say=print):
         tz = fleet.main.tz_offset_s
         new = D.Fleet.from_dict(json.loads(json.dumps(fleet.to_dict())))
         new.main.tz_offset_s = tz
+        new.wait_cap_s = fleet.wait_cap_s          # the runner sets it every step; the store does not keep it
+        new.main.recovered_log = fleet.main.recovered_log  # DERIVED, the bench's record of the day's recoveries
         new.load_older(json.loads(json.dumps(fleet.older_to_dict())))
         # the day's runs are copies now, and the day's repair edits the copies: the bench's list follows them
         # (a run split in two shares its span: the runs of one span follow in the order they were filed)
@@ -718,7 +720,9 @@ def run(args, transform=None, say=print):
                                 for n, spans in switch_spans.items()} or None,
                       numbers={n: held(rows, t, e) for n, rows in drivers.items()} or None,
                       inputs={n: held(rows, t, e) for n, rows in inputs.items()} or None,
-                      volts={n: {p: cut(rows, t, e) for p, rows in byp.items()} for n, byp in grid_v.items()} or None)
+                      # the voltages without the window-start copy too, as the runner hands them (INS-40)
+                      volts={n: D.without_window_start({p: cut(rows, t, e) for p, rows in byp.items()}, t)
+                             for n, byp in grid_v.items()} or None)
         if e >= restart_at:
             fleet = restarted(fleet)
             restart_at = e + restart_s

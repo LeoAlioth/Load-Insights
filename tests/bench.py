@@ -368,7 +368,11 @@ def _replay(folder: str, site: str | None, before=None):
         # production's house, always, where the site has one (PROD_HOUSE): the owner's
         # template sensor is not what the integration reads (the owner, 2026-10-29) -
         # an EVBox charge scored 41 % hidden on it against 70 % on this
-        return _prod_house(s, key, which) if which in PROD_HOUSE else s
+        if which in PROD_HOUSE:
+            return _prod_house(s, key, which)
+        # a circuit site (home-hisa, home-mansarda) reads its 3EM as the main: the template in its folder is read by
+        # nobody, and replay.run refused the whole folder for it (since 2026-10-29)
+        return {k: v for k, v in s.items() if not k.startswith(R.TEMPLATE_HOUSE)}
     return R.run(R.parse(argv), transform, say=lambda *a, **k: None)
 
 

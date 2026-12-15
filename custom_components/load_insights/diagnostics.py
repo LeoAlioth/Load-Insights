@@ -116,8 +116,14 @@ def _detection(runner) -> dict:
         "caught_up": runner.caught_up,
         "samples_read": runner.samples_read,
         "last_pass": dict(runner.last_pass),
+        # how far behind its meters the grid is read, and which meter's lag sets it
+        "horizon": runner.fleet.horizon_source(),
         "last_hourly_check": dict(runner.last_hourly_check),
         "input_cache_check": dict(runner.input_cache_check),
+        # streaming: declared time less step time, the daily comparison with the recorder, the minute's work
+        "step_latency": dict(runner.step_latency),
+        "stream_audit": dict(runner.stream_audit),
+        "last_minute": dict(runner.last_minute),
         "footprint": runner.fleet.footprint(),        # what the memory goes to, by count
         "reactive_from": dict(runner.reactive_from),
         # each one-figure inverter's phases on the grid meter's, learned from

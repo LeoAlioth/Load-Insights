@@ -468,14 +468,33 @@ def _truth(rows: list) -> tuple:
     return sum(max(0.0, w - floor) * d for w, d in held) / 3600.0, floor, floor * span / 3600.0
 
 
+GONE_UNOWNED = True    # an evicted pair ("gone N") owns no load - production can never name it; GONE=owner: the old card
+
+
+def _gone(sid) -> bool:
+    return isinstance(sid, str) and "gone " in sid
+
+
 def _own(per_pair: dict, names) -> dict:
     """pair -> the load among ``names`` holding the most of its energy,
-    where that is at least half of it."""
+    where that is at least half of it (never an evicted pair under GONE=unowned)."""
     out = {}
     for sid, row in per_pair.items():
+        if GONE_UNOWNED and _gone(sid):
+            continue
         best = max((n for n in names if n in row), key=row.get, default=None)
         if best is not None and row[best] >= 0.5 * row["total"]:
             out[sid] = best
+    return out
+
+
+def _pool(per_pair: dict, key_of) -> dict:
+    """``per_pair``'s rows summed by ``key_of(pair)`` - the signature each pair is in (BY=signature, INS-36)."""
+    out: dict = {}
+    for sid, row in per_pair.items():
+        acc = out.setdefault(key_of(sid), {"total": 0.0, "n": 0})
+        for k, v in row.items():
+            acc[k] = acc.get(k, 0) + v
     return out
 
 
@@ -686,8 +705,22 @@ def energy(site: str, folder: str, dials: list) -> dict:
     out_path = next((d[4:] for d in dials if d.startswith("OUT=")), None)
     worth = any(d == "WORTH=1" for d in dials)
     noop = next((d[5:] for d in dials if d.startswith("NOOP=")), None)
-    tag = (B._apply([d for d in dials if not d.startswith(("PLANT=", "QGATE=", "OUT=", "WORTH=", "NOOP="))])
-           + (f" QGATE={gate:g}" if gate else "") + (" WORTH=1" if worth else "") + (f" NOOP={noop}" if noop else ""))
+    # BY=signature: a load owns signatures (Pair.signature, the pairs joined on a shared group), not pairs (INS-36)
+    by = next((d[3:] for d in dials if d.startswith("BY=")), "pair")
+    if by not in ("pair", "signature"):
+        raise SystemExit(f"BY={by}: pair or signature")
+    # GONE=unowned, the default since 2026-12-03: an evicted pair's runs stay detected energy but own no load.
+    # GONE=owner (the old card) lets a "gone N" pair own its load - up to 68 % of Home's detected kWh,
+    # Polnilnica hidden 35.4 kWh "right" of which 34.9 in pairs production evicted and can never name
+    global GONE_UNOWNED
+    gone = next((d[5:] for d in dials if d.startswith("GONE=")), "unowned")
+    if gone not in ("owner", "unowned"):
+        raise SystemExit(f"GONE={gone}: owner or unowned")
+    GONE_UNOWNED = gone == "unowned"
+    tag = (B._apply([d for d in dials if not d.startswith(("PLANT=", "QGATE=", "OUT=", "WORTH=", "NOOP=", "BY=",
+                                                           "GONE="))])
+           + (f" QGATE={gate:g}" if gate else "") + (" WORTH=1" if worth else "") + (f" NOOP={noop}" if noop else "")
+           + (" BY=signature" if by == "signature" else "") + ("" if GONE_UNOWNED else " GONE=owner"))
     log, undo = _instrument()
     try:
         fleet, filed, _ = B._run(folder, site, _noop(noop, planted(plants)) if noop else planted(plants))
@@ -734,10 +767,24 @@ def energy(site: str, folder: str, dials: list) -> dict:
         cur = det._current(s.pair_id) if s.pair_id is not None else None
         return cur if cur in by_id else f"gone {s.pair_id}"
     sids = [sid_of(s) for s in filed]
+
+    def gid_of(s):
+        # the start group the run began in, followed through the daily joins (Detector._final)
+        d, name = det, ""
+        if s.parent_pair:
+            name, s = s.parent_pair
+            while s.parent_pair:
+                name, s = s.parent_pair
+            d = fleet.subs[name]
+        p = next((x for x in ([s.pair] if getattr(s, "pair", None) else []) + list(getattr(s, "legs", ()))
+                  if x and x[0] is not None), None)
+        return f"{name}:{d._final(p[0])}" if p else f"{name}:none"
+    gids = [gid_of(s) for s in filed]
+    by_group: dict = collections.defaultdict(lambda: collections.defaultdict(float))
     run_wh = _run_credit([s for s in filed if s.energy_wh > 0 and s.quality >= gate], runs)
     kitchen_wh = _run_credit([s for s in filed if s.energy_wh > 0 and s.quality >= gate], kitchen, KITCHEN_RUN_S)
 
-    def attribute(keep=lambda s: True):
+    def attribute(keep=lambda s: True, group=None):
         """(per pair: its energy, runs and each load's share; each
         load's credited sessions; Wh below the quality gate) over the sessions
         ``keep`` keeps."""
@@ -770,6 +817,8 @@ def energy(site: str, folder: str, dials: list) -> dict:
                 if credit > 0:
                     row[name] = row.get(name, 0.0) + credit
                     credited[name].append(s)
+                    if group is not None:
+                        group[name][gids[k]] += credit
             for name, (rows, ptimes) in plant_rows.items():
                 # as a meter's: only a run the plant switched on with, each moment once - credited by overlap alone,
                 # every run spanning a pulse took it again (a daily 2 kW plant 13.7 kWh right of 7.3, 2026-11-09)
@@ -785,7 +834,24 @@ def energy(site: str, folder: str, dials: list) -> dict:
             if id(s) in run_wh:       # the fridges as one load, too
                 row[FRIDGES] = row.get(FRIDGES, 0.0) + min(sum(wh for _, wh in run_wh[id(s)]), s.energy_wh)
         return per_pair, credited, gated
-    per_pair, credited, gated = attribute()
+    per_pair, credited, gated = attribute(group=by_group)
+
+    def sig_of(sid):
+        # the signature a pair is in: "@<sig>" for the grid meter's, "Mansarda@<sig>" for a meter's own; an
+        # evicted pair stays its own
+        x = by_id.get(sid)
+        if x is None or not x.signature:
+            return sid
+        return f"{sid.split('#')[0] if isinstance(sid, str) else ''}@{x.signature}"
+    for sid in list(by_id):
+        key = sig_of(sid)
+        if key != sid and (key not in by_id or by_id[key].count < by_id[sid].count):
+            by_id[key] = by_id[sid]               # the signature printed as its largest pair
+    per_sig = _pool(per_pair, sig_of)
+    pooled = (lambda pp: _pool(pp, sig_of)) if by == "signature" else (lambda pp: pp)
+    by_pair, per_pair = per_pair, pooled(per_pair)
+    if by == "signature":
+        sids = [sig_of(sid) for sid in sids]
     # a meter of EXTRA_SUBS is scored from its first reading - Home's fan and
     # blinds from 22 Sep; the fridges over the sessions credited a run the
     # finder found - it finds about half of them (2026-10-02: 46 of the 126
@@ -805,6 +871,21 @@ def energy(site: str, folder: str, dials: list) -> dict:
            "pairing": _pairing(log, credited)}
     for k, names in tables.items():
         res["tables"][k], res["owners"][k] = _table(per_pair, truth, floors, names, small, scope)
+    # fragmentation (the wider groups' bench, 2026-11-16): how many pairs and how many start
+    # groups (after the daily joins) hold 90 % of each measured load's credited energy
+    def n90(vals):
+        vals, acc = sorted(vals, reverse=True), 0.0
+        for i, v in enumerate(vals):
+            acc += v
+            if acc >= 0.9 * sum(vals):
+                return i + 1
+        return 0
+    for tab in res["tables"].values():
+        for n, g in tab["loads"].items():
+            g["pairs90"] = n90([r[n] for r in by_pair.values() if r.get(n, 0.0) > 0])
+            g["sigs90"] = n90([r[n] for r in per_sig.values() if r.get(n, 0.0) > 0])
+            g["groups90"] = n90(list(by_group.get(n, {}).values()))
+    res["groups"] = len(det.edges), sum(c.joined is None for c in det.edges)
     own = res["owners"]["devices"]
     res["sessions"] = [[s.phases, round(s.start, 3), round(s.end, 3), round(s.energy_wh, 3), sid, own.get(sid)]
                        for s, sid in zip(filed, sids)]
@@ -854,7 +935,7 @@ def _print_run(res: dict, per_pair: dict, by_id: dict) -> None:
                           key=lambda x: x[0], reverse=True)[:3]   # ids mix numbers and "gone N"
             went_s = " ".join(f"#{sid}:{e/1000:.2f}kWh={e/row['total']:.0%}of{row['n']}" for e, sid, row in went)
             print(f"  {'':{len(k) + 1}s} {name:20s} {g['truth_kwh']:9.2f} {g['floor_kwh']:9.2f} {g['attributed_kwh']:10.2f} "
-                  f"{g['correct_kwh']:9.2f} {_pct(g['capture']):>7s} {_pct(g['impurity']):>8s}  {pairs}   {went_s}")
+                  f"{g['correct_kwh']:9.2f} {_pct(g['capture']):>7s} {_pct(g['impurity']):>8s}  90%-in {g.get('pairs90')}p/{g.get('sigs90')}s/{g.get('groups90')}g  {pairs}   {went_s}")
         print(f"  {'':{len(k) + 1}s} {'all':20s} {tab['truth_kwh']:9.2f} {'':9s} {tab['attributed_kwh']:10.2f} "
               f"{tab['attributed_kwh'] - tab['wrong_kwh']:9.2f} {_pct(tab['capture']):>7s} {_pct(tab['impurity']):>8s}"
               f"   capture weighted by energy, impurity pooled")
@@ -1076,6 +1157,9 @@ def card(args: list) -> None:
                     six = got[(site, m, "6")]["tables"][tname]
                     sh = [(six["loads"].get(name) or {}).get(k) if t else six.get(k) for k in ("capture_share", "impurity_share")]
                     row += f" {vals[0]:>20s} {vals[1]:>20s} {_pct(sh[0]) + '/' + _pct(sh[1]):>11s}"
+                    if t:
+                        g6 = six["loads"].get(name) or {}
+                        row += f" {str(g6.get('pairs90')) + 'p/' + str(g6.get('sigs90')) + 's/' + str(g6.get('groups90')) + 'g':>12s}"
                 lines.append(row)
         if first["rest"]:
             r = first["rest"]
@@ -1322,6 +1406,17 @@ def check() -> None:
     assert tab["loads"]["Pump"]["capture"] == 0.0 and tab["loads"]["Pump"]["impurity"] is None
     assert round(tab["capture"], 2) == 0.75 and round(tab["impurity"], 3) == 0.053   # 9 of 12; 0.5 of 9.5
     assert _own(per_pair, ["Pump"]) == {}          # a truth set without the boiler: still nobody's
+    # GONE=unowned (the default): an evicted pair owns nothing, its energy stays detected (2026-12-03)
+    global GONE_UNOWNED
+    ev = {"gone 7": {"total": 100.0, "n": 1, "Boiler": 100.0}, "M#gone 3": {"total": 50.0, "n": 1, "Boiler": 50.0}}
+    keep = GONE_UNOWNED
+    try:
+        GONE_UNOWNED = True
+        assert _own(ev, ["Boiler"]) == {} and _own(per_pair, ["Boiler"]) == {1: "Boiler"}
+        GONE_UNOWNED = False                       # GONE=owner, the old card
+        assert set(_own(ev, ["Boiler"])) == {"gone 7", "M#gone 3"}
+    finally:
+        GONE_UNOWNED = keep
     # share-credited: each pair by the load's share of it - 9000^2/9500 + 400^2/1000 right of 9400
     assert round(b["capture_share"], 4) == 0.8686 and round(b["impurity_share"], 4) == 0.0759
     p = tab["loads"]["Pump"]                      # nobody's pair #2 still credits it its 45 %

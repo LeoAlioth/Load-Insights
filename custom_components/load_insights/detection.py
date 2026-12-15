@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import functools
 import logging
 import os
@@ -9,7 +10,7 @@ import time
 import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from homeassistant.components.energy.data import async_get_manager
 from homeassistant.components.recorder import get_instance, history
@@ -24,11 +25,17 @@ from homeassistant.const import (
     EVENT_RECORDER_HOURLY_STATISTICS_GENERATED,
     UnitOfEnergy,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_call_later, async_track_time_change
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_change,
+    async_track_time_interval,
+)
 from homeassistant.helpers.json import json_bytes
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import STORAGE_DIR, Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -55,7 +62,8 @@ from .const import (
     DETECTION_BACKFILL_DAYS,
     CONF_METER_WAIT,
     DETECTION_SLICE_HOURS,
-    PREFETCH_MAX_MIN,
+    STREAM_SETTLE_S,
+    STREAM_TICK_S,
     HISTORY_SAVE_INTERVAL_S,
     SAVE_MAX_INTERVAL_S,
     DOMAIN,
@@ -71,6 +79,8 @@ from .insights.detect import (
     SYSTEM_PHASES,
     Detector,
     Fleet,
+    LivePower,
+    LIVE_WRITE_MIN_S,
     carries_generation,
     _align,
     _reactive,
@@ -299,8 +309,8 @@ def energy_site(hass: HomeAssistant, prefs) -> SiteModel:
 
 
 def meter_devices(hass: HomeAssistant, device_id: str) -> List[str]:
-    """The device and the devices that hang off it (via_device_id) - see
-    device_rows.
+    """The device and the devices that hang off it (via_device_id, or 2026.12's
+    parent_device_id) - see device_rows.
 
     Looked for among the devices of the meter's own config entries:
     `registry.devices` used as a mapping (`.values()` too) is deprecated from
@@ -320,10 +330,30 @@ def meter_devices(hass: HomeAssistant, device_id: str) -> List[str]:
             entry_ids = meter.config_entries
         ids += dict.fromkeys(d.id for entry_id in entry_ids
                              for d in dr.async_entries_for_config_entry(devices, entry_id)
-                             if d.via_device_id == device_id)
+                             if getattr(d, "via_device_id", None) == device_id)
+        # child devices (Core 2026.9+, parent_device_id, no via_device_id) are not among a config entry's
+        # devices: Home's Shelly Pro 3EM phases became children with 2026.12, Hisa and Mansarda were read as
+        # one channel and their names never came back (2026-12-02)
+        children = getattr(dr, "async_entries_for_parent_device", None)
+        if children is not None:
+            ids += [d.id for d in children(devices, device_id) if d.id not in ids]
     except Exception:                        # a registry we cannot read is not fatal
         pass
     return ids
+
+
+def channels_changed(stored: Optional[Dict[str, List[str]]], now: Dict[str, List[str]],
+                     learned: Dict[str, List[str]]) -> bool:
+    """Is a meter read through other channels than its library was learned on, so the library must start again
+    (names kept)? A channel's label means another reading then: Hisa's ``a`` was its total while Home Assistant
+    2026.12 hid its phase devices (2026-12-02), and its phase A once they are found again. ``stored``: the
+    channels as last resolved (None before they were stored: the detectors' own ``learned`` channels decide, a
+    meter of one learned channel now read through several, or one learned on a channel it no longer has). A
+    meter new or gone is no change."""
+    if stored is None:
+        return any(learned.get(n) and (set(learned[n]) - set(ch) or (len(ch) > 1 and len(learned[n]) == 1))
+                   for n, ch in now.items())
+    return any(n in stored and sorted(stored[n]) != sorted(ch) for n, ch in now.items())
 
 
 def area_id(hass: HomeAssistant, entity_id: Optional[str]) -> Optional[str]:
@@ -438,11 +468,12 @@ def _profiled(prof, job):
 
 
 class DetectionRunner(DataUpdateCoordinator[None]):
-    """Every minute of the clock (_on_minute), read what the meter has recorded since
-    the last processed instant and feed it to the detector. The first run
-    backfills the recorder's window in slices, one per call, so no single
-    query is large; the detector's state, sessions and pairs persist in
-    .storage so a restart resumes where it stopped.
+    """The configured sensors' state changes, streamed into the detector (docs/specs/2026-11-11-streaming-pipeline.md,
+    step 2): every STREAM_TICK_S (_tick, 5 s) the readings up to a second ago, assembled and run in one executor job (_step);
+    once a minute (_minute) the detector settled, live power, the save, the entities. What the stream did not see -
+    the backfill on a fresh start, the stretch a restart missed - the recorder fills, an hour's slice a step, through
+    the same assembly. The detector's state, sessions and pairs persist in .storage so a restart resumes where it
+    stopped.
 
     A coordinator for its schedule and its listeners, never for data: a pass
     tells the entities itself (async_update_listeners) at the moment it has
@@ -479,11 +510,16 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         # how many meter readings the runs have actually had to work with,
         # so "no loads found" can be told from "no data"
         self.samples_read: int = 0
-        # Watts per NAMED load as of the data processed - see _update_live_power
+        # Watts per NAMED load as last written (LivePower, streaming spec step 3), and each one's entity's write
         self.live_power: Dict[str, float] = {}
-        self._live_marks: Dict[str, int] = {}
-        self._live_shown: Dict[str, List[float]] = {}
-        self._mark_ts: Optional[float] = None
+        self._livepower = LivePower()
+        self._live_due: Dict[str, float] = {}
+        self._live_writers: Dict[str, Callable[[], None]] = {}
+        # the entities that show what is running (Running, the running list): written when the set changes,
+        # not with the minute's update (INS-39) - see _write_running
+        self._running_writers: Dict[int, Callable[[], None]] = {}
+        self._running_was: Optional[frozenset] = None
+        self._dashboard_was: Optional[tuple] = None     # _dashboard_key as the Energy dashboard list was last written
         self._saved_at: Optional[float] = None
         self._history_saved_at: Optional[float] = None
         self._inputs_primed = False       # see _read_inputs
@@ -497,6 +533,9 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         # window - once, as soon as it has an hour (async_backfill_statistics).
         # Stored, so a restart before then still carries it
         self.carries: Dict[str, List[str]] = {}
+        # meter -> the channels it is read through (_channels_changed); stored. None: nothing stored yet
+        self.channels: Optional[Dict[str, List[str]]] = None
+        self._channels_reset = False
         self.last_run: Optional[datetime] = None
         # seconds the last pass spent reading the recorder and detecting, and
         # the hours it covered: where a backfill's time goes
@@ -507,15 +546,37 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         self._window = None          # ...and profile_seconds' whole-process profiler while it runs
         self.last_hourly_check: Dict[str, float] = {}
         self._active_memo: Optional[tuple] = None      # see active_by_name
+        self._energy_memo: Optional[tuple] = None      # see energy_by_name
         self._names_memo: Optional[tuple] = None       # see names_now
         self._input_cache: Dict[str, tuple] = {}       # see _input_states: (since, end, every row) per input
         self._input_passes: Dict[str, int] = {}        # passes read per input, for the audit (INPUT_AUDIT_PASSES)
         self._input_starts: Dict[str, list] = {}       # this pass's start rows, every input's (_start_rows)
+        self._input_rows: Dict[str, tuple] = {}        # this pass's rows, every input's, read together (_batch_inputs)
         self.input_cache_check: Dict[str, object] = {}
         self._profile_rows: List[dict] = []
         self._listener_s: Dict[str, float] = {}
-        # a short pass's every reading, fetched in one query: (start, end, rows by entity) - see _prefetch
+        # the window being assembled: (start, end, rows by entity) - from the stream's buffer live, the recorder
+        # for a gap (_step)
         self._pass_rows: Optional[tuple] = None
+        # streaming (step 2): the Energy dashboard's site as last read (_refresh_config); every entity the
+        # assembly has asked for, listened to (_listen); those a window had no rows for (_read_raw)
+        self._site = None
+        self._wanted: set = set()
+        self._missing: set = set()
+        self._stream = _Stream()
+        self._input_buf: Dict[str, list] = {}         # an input's State objects since its last read (_input_states)
+        self._listening: set = set()
+        self._unlisten = None
+        self._live = False            # the stream holds everything since last_processed: windows come from it
+        self._listen_from: Optional[float] = None     # when listening began: the recorder fills what is before it
+        self._settled_to: Optional[float] = None      # the end the minute's settle ran to (_minute)
+        # declared time minus step time, the last steps' (seconds) - see _note_latency
+        self._lags: List[float] = []
+        self._lag_seen: Dict[tuple, float] = {}
+        self.step_latency: Dict[str, float] = {}
+        self.stream_audit: Dict[str, object] = {}      # the daily comparison with the recorder (_audit_stream)
+        self.last_minute: Dict[str, float] = {}         # what the minute's work took (_minute)
+        self._audited_day: Optional[str] = None
         self.reactive_from: Dict[str, str] = {}      # phase -> what its reactive power was read from
         # the library: a Store's file, but written and read by _write_store / async_start,
         # not through Store - see _write_store
@@ -531,6 +592,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         # rename, a statistics rewrite - each waits for the pass to finish
         self._lock = asyncio.Lock()
         self._stopping = False
+        self._config_pending = False             # a registry refresh queued on the lock: one is enough
         # what detection named by itself and put on the Energy dashboard (INS-21)
         self.autonamer = AutoNamer(self)
 
@@ -604,21 +666,38 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         self.all_submeters = await self._resolve_submeters()
         self.submeters = {n: m for n, m in self.all_submeters.items() if not m.get("ignored")}
 
-    async def _inverter_terms(self, start: datetime, end: datetime) -> List[tuple]:
+    def _inverter_terms(self, start: datetime, end: datetime) -> List[tuple]:
         """Each inverter as (rows, sign) per phase: its output, less its input.
 
         An inverter contributes what it ADDS. A PV string inverter has no AC
         input and contributes its whole output; a hybrid with the grid
         flowing through it contributes the difference, so the grid it passed
         on is not counted a second time. Nothing here consults a wiring flag,
-        because the sum telescopes either way."""
+        because the sum telescopes either way.
+
+        With no inverter set up, the Energy dashboard's solar sources stand in as inverters with no input (the
+        owner, 2026-11-11, INS-23): without them the house was the grid meter alone, below zero whenever the
+        sun exported (Andrej's site, 2026-10-21, until his inverter was entered by hand). A source that only
+        has a total is spread over the grid meter's phases in equal shares, as an inverter's total is."""
         out: List[tuple] = []
+        if not self.entry.options.get(CONF_INVERTERS):
+            phases = [p for p in PHASES if self.config.get(f"{GRID_PREFIX}power_{p}")] or list(PHASES)
+            for fields in self._dashboard_arrays():
+                ids = {v for v in fields.values() if v}
+                if len(ids) == 1:
+                    cfg, share = {f"power_{p}": next(iter(ids)) for p in phases}, 1.0 / len(phases)
+                else:
+                    cfg, share = {k: v for k, v in fields.items() if v}, 1.0
+                rows, _ = self._read(start, end, cfg)
+                if rows:
+                    out.append((rows, share))
+            return out
         for k, inv in enumerate(self.entry.options.get(CONF_INVERTERS) or []):
             for prefix, sign in (("", 1.0), (CONF_INV_INPUT_PREFIX, -1.0)):
                 cfg = {f"power_{p}": inv.get(f"{prefix}power_{p}") for p in PHASES}
                 total = inv.get(f"{prefix}power")
                 if total and not any(cfg.values()):
-                    split = await self._inverter_split(start, end, inv, total, prefix or f"inv{k}")
+                    split = self._inverter_split(start, end, inv, total, prefix or f"inv{k}")
                     if split is not None:
                         out.append((split, sign))
                         continue
@@ -632,11 +711,11 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                 cfg = {k: v for k, v in cfg.items() if v}
                 if not cfg:
                     continue
-                rows, _ = await self._read(start, end, cfg)
+                rows, _ = self._read(start, end, cfg)
                 out.append((rows, sign * share))
         return out
 
-    async def _inverter_split(self, start: datetime, end: datetime, inv: dict, total: str,
+    def _inverter_split(self, start: datetime, end: datetime, inv: dict, total: str,
                               name: str) -> Optional[Dict[str, list]]:
         """A one-figure inverter's output on each GRID phase by its phases' V x I
         share, through the map its voltages vote against the grid meter's
@@ -647,13 +726,17 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         each phase hid that, a share through the wrong map would not."""
         fields = {f"{kind}_{p}": inv.get(f"{kind}_{p}") for kind in ("voltage", "current") for p in PHASES}
         if not all(fields.values()) and inv.get(CONF_INV_DEVICE):
-            matched = match_rows(device_rows(self.hass, inv[CONF_INV_DEVICE]))
+            memo = self.__dict__.setdefault("_resolve_memo", {})
+            key = ("inv", inv[CONF_INV_DEVICE])
+            if key not in memo:              # once per configuration, as the triples
+                memo[key] = match_rows(device_rows(self.hass, inv[CONF_INV_DEVICE]))
+            matched = memo[key]
             fields = {key: fields[key] or matched.get(key) for key in fields}
         grid_v = {f"voltage_{p}": self.config.get(f"{GRID_PREFIX}voltage_{p}") for p in PHASES}
         if not all(fields.values()) or not all(grid_v.values()):
             return None
-        own = await self._read_raw(start, end, {**fields, "power_a": total})
-        grid = await self._read_raw(start, end, grid_v)
+        own = self._read_raw(start, end, {**fields, "power_a": total})
+        grid = self._read_raw(start, end, grid_v)
         volts = {p: own.get(("voltage", p)) or [] for p in PHASES}
         amps = {p: own.get(("current", p)) or [] for p in PHASES}
         rows = own.get(("power", "a")) or []
@@ -665,7 +748,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             return None
         return share_split(rows, volts, amps, mapping, PHASES)
 
-    async def _derive_load(self, start: datetime, end: datetime) -> Dict[str, list]:
+    def _derive_load(self, start: datetime, end: datetime) -> Dict[str, list]:
         """What the house drew, per phase, from the grid and the inverters.
 
             house = grid meter + SUM over inverters of (output - input)
@@ -683,7 +766,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         self.array_in_house = {}
         override = {f"power_{p}": self.config.get(f"power_{p}") for p in PHASES}
         if any(override.values()):
-            samples, _ = await self._read(start, end, {k: v for k, v in override.items() if v})
+            samples, _ = self._read(start, end, {k: v for k, v in override.items() if v})
             return samples
 
         terms: List[tuple] = []
@@ -691,11 +774,11 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         grid_cfg = {k: v for k, v in grid_cfg.items() if v}
         grid_rows: Dict[str, list] = {}
         if grid_cfg:
-            grid_rows, _ = await self._read(start, end, grid_cfg)
-        inverters = await self._inverter_terms(start, end)
+            grid_rows, _ = self._read(start, end, grid_cfg)
+        inverters = self._inverter_terms(start, end)
         if grid_rows:
             generation = _sum_phases(rows for rows, sign in inverters if sign > 0)
-            sign = await self._grid_sign(grid_rows, generation)
+            sign = self._grid_sign(grid_rows, generation)
             terms.append((grid_rows, sign))
         terms.extend(inverters)
         if not terms:
@@ -712,7 +795,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                 self.array_in_house[p] = _align(combine(added), out[p])
         return {p: rows for p, rows in out.items() if rows}
 
-    async def _grid_sign(self, grid_rows: Dict[str, list],
+    def _grid_sign(self, grid_rows: Dict[str, list],
                          generation: Optional[Dict[str, list]]) -> float:
         """+1 where the grid meter reads import positive, -1 where it does
         not - because "the house is the meter plus the inverter" is true only
@@ -725,7 +808,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         for the phases is an assumption - a safe one on one device, and
         exports_positive stays as the cross-check for a site that has left
         the power config empty."""
-        for spec in await self._site_grid_power():
+        for spec in self._site_grid_power():
             if spec.polarity is not None:
                 return float(spec.polarity)
         if generation:
@@ -737,14 +820,10 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         # the last pass that could tell, where this one is too short to
         return -1.0 if self._exports_positive else 1.0
 
-    async def _site_grid_power(self) -> list:
-        try:
-            manager = await async_get_manager(self.hass)
-            return list(energy_site(self.hass, manager.data).grid_power)
-        except Exception:  # noqa: BLE001 - a missing dashboard is not an error
-            return []
+    def _site_grid_power(self) -> list:
+        return list(self._site.grid_power) if self._site is not None else []
 
-    async def _resolve_solar(self) -> List[Dict[str, str]]:
+    def _resolve_solar(self) -> List[Dict[str, str]]:
         """Each array's power, per phase where the inverter publishes it.
 
         A grid meter carries the house MINUS the array, so every cloud is a
@@ -778,9 +857,13 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                     out.append(fields)
             if out:
                 return out
-        manager = await async_get_manager(self.hass)
-        site = energy_site(self.hass, manager.data)
-        if not site.solar:
+        return self._dashboard_arrays()
+
+    def _dashboard_arrays(self) -> List[Dict[str, str]]:
+        """Each of the Energy dashboard's solar sources as an array's power per phase (a total in every phase
+        where its device has no per-phase powers), never a meter's reading on the same device (array_rows)."""
+        site = self._site
+        if site is None or not site.solar:
             return []
         registry = er.async_get(self.hass)
         spare = list(site.solar_power)
@@ -791,7 +874,11 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             entry = registry.async_get(stat)
             if entry is not None and entry.device_id:
                 # the inverter's device may carry the grid meter too (SolarEdge Modbus Multi's M1)
-                matched = match_rows(array_rows(device_rows(self.hass, entry.device_id), grid_power))
+                memo = self.__dict__.setdefault("_resolve_memo", {})
+                key = ("array", entry.device_id, tuple(grid_power))
+                if key not in memo:          # once per configuration, as the triples
+                    memo[key] = match_rows(array_rows(device_rows(self.hass, entry.device_id), grid_power))
+                matched = memo[key]
                 found = {k: v for k, v in matched.items() if k.startswith("power_")}
             if len([p for p in PHASES if found.get(f"power_{p}")]) >= 2:
                 fields = found
@@ -836,10 +923,27 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         read_ids = [e for e in self.entry.options.get(CONF_INPUT_ENTITIES) or []
                     if e.split(".", 1)[0] in SWITCH_DOMAINS or e.split(".", 1)[0] in NUMBER_DOMAINS
                     or e.split(".", 1)[0] in STATE_DOMAINS]
-        # every input's start row in one query: one per input was ~0.55 s of a pass at Home (19 inputs, 2026-11-09)
-        self._input_starts = await self._start_rows(read_ids, since)
+        skip: set = set()
+        if self._live:
+            # streaming: only the inputs that changed since the last step (_input_dirty), one not read yet, or
+            # one whose daily audit is due - read every second, all 19 of Home's cost 4.8 s of CPU per 2 min
+            # (2026-11-12); an unchanged one would only hand the detector rows it has merged already
+            dirty = self.__dict__.setdefault("_input_dirty", set())
+            skip = {eid for eid in read_ids if eid not in dirty and eid in self._input_cache and not self._audit_due(eid)}
+            dirty.difference_update(read_ids)
+            # each input's start row from its kept rows (every row of any kind, as the recorder's start-time
+            # statement takes), its new rows from the state changes (_input_states) - no query
+            self._input_starts = {eid: [st for st in (self._input_cache.get(eid) or (0, 0, []))[2]
+                                        if st.last_updated <= since][-1:] for eid in read_ids if eid not in skip}
+            self._input_rows = {}
+        else:
+            # every input's start row in one query: one per input was ~0.55 s of a pass at Home (19 inputs, 2026-11-09)
+            self._input_starts = await self._start_rows(read_ids, since)
+            await self._batch_inputs(read_ids, since, end)
         for eid in self.entry.options.get(CONF_INPUT_ENTITIES) or []:
             domain = eid.split(".", 1)[0]
+            if eid in skip:
+                continue
             if domain not in SWITCH_DOMAINS and domain not in NUMBER_DOMAINS and domain not in STATE_DOMAINS:
                 continue
             # A climate or a fan is read by an ATTRIBUTE - a thermostat's
@@ -877,6 +981,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             if on is not None:
                 spans.append((on, None))
             switches[eid] = [(a, b) for a, b in spans if a > since.timestamp() + 1.0]
+        self._input_rows = {}
         return switches, numbers, inputs
 
     def holds_one_device(self, name: str) -> bool:
@@ -1237,6 +1342,15 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             self._active_memo = (key, self.fleet.active_by_name(now))
         return self._active_memo[1]
 
+    def energy_by_name(self) -> Dict[str, float]:
+        """Fleet.energy_by_name, worked out once for all the named loads' energy sensors, kept as active_by_name
+        is: every one walked every pair of every detector for its own name - 42 walks per 2 min at Home, 0.22 s
+        of the minute's entity update (2026-11-16). Shared: read it, never write."""
+        key = (self.last_processed, int(dt_util.utcnow().timestamp()))
+        if self._energy_memo is None or self._energy_memo[0] != key:
+            self._energy_memo = (key, self.fleet.energy_by_name())
+        return self._energy_memo[1]
+
     async def _input_states(self, eid: str, domain: str, since: datetime, end: datetime) -> list:
         """The input's recorder states over (since, end), as _read_inputs' own query returns them, from kept
         rows and only what came since the last read (2026-11-09): every pass re-read SWITCH_MEMORY_S (4 h)
@@ -1270,24 +1384,40 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                 include_start_time_state=start_row, significant_changes_only=False))
 
         kept = self._input_cache.get(eid)
+        pre = self._input_rows.get(eid)              # this pass's batch read (_batch_inputs), when it covers this read
         if kept is None or kept[0] > since or kept[1] < since:
-            rows = list((await read(since, True)).get(eid, []))
+            rows = list(pre[1]) if pre is not None and pre[0] is None else list((await read(since, True)).get(eid, []))
         else:
             # read again from INPUT_OVERLAP_S before the last read's end: a reading stamped before that end but
             # committed after the read (Home's boiler temperature, one row in 1,369, 2026-11-09) is found
             # the next time, and the kept rows give way to what was read again from there
             frm = kept[1] - timedelta(seconds=INPUT_OVERLAP_S)
             edge = frm.timestamp()
-            new = [st for st in (await read(frm - timedelta(microseconds=1), False)).get(eid, [])
-                   if st.last_updated.timestamp() >= edge]
+            if self._live:
+                # streaming: its state changes since, as the recorder would hand them back (< end), the buffer
+                # trimmed to what the next read's overlap can still ask for
+                buf = self._input_buf.get(eid) or []
+                got = [st for st in buf if edge <= st.last_updated.timestamp() < end.timestamp()]
+                # ...with the kept rows from the edge on: the first live read's edge can lie before listening
+                # began, and what changed between is only in the rows the recorder handed the last gap read
+                have = {(st.last_updated, st.state) for st in got}
+                got = sorted([st for st in kept[2] if st.last_updated.timestamp() >= edge
+                              and (st.last_updated, st.state) not in have] + got, key=lambda st: st.last_updated)
+                self._input_buf[eid] = [st for st in buf if st.last_updated.timestamp() >= end.timestamp() - 2 * INPUT_OVERLAP_S]
+            else:
+                got = (pre[1] if pre is not None and pre[0] is not None and pre[0] <= frm - timedelta(microseconds=1)
+                       else (await read(frm - timedelta(microseconds=1), False)).get(eid, []))
+            new = [st for st in got if st.last_updated.timestamp() >= edge]
             rows = [st for st in kept[2] if st.last_updated.timestamp() < edge] + new
             # all after since, and the newest before it - the start row of this window and the next
             cut = next((i for i, st in enumerate(rows) if st.last_updated >= since), len(rows))
             rows = rows[max(0, cut - 1):]
         self._input_cache[eid] = (since, end, rows)
         got = await own(rows)
-        self._input_passes[eid] = self._input_passes.get(eid, 0) + 1
-        if self._input_passes[eid] % INPUT_AUDIT_PASSES == zlib.crc32(eid.encode()) % INPUT_AUDIT_PASSES:
+        # the audit once a day per input, at a minute of the day of its own (INPUT_AUDIT_PASSES minutes): by the
+        # clock, now a step runs every second rather than a pass every minute
+        if self._audit_due(eid):
+            self._input_passes[eid] = int(time.time() // 60)
             full = await self._input_states_full(eid, domain, since, end)
             c = self.input_cache_check
             c["compared"] = c.get("compared", 0) + 1
@@ -1301,6 +1431,12 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                 return full
         return got
 
+    def _audit_due(self, eid: str) -> bool:
+        """Whether an input's daily audit (_input_states_full) falls in this minute and has not run in it."""
+        minute = int(time.time() // 60)
+        return (minute % INPUT_AUDIT_PASSES == zlib.crc32(eid.encode()) % INPUT_AUDIT_PASSES
+                and self._input_passes.get(eid) != minute)
+
     async def _start_rows(self, eids: List[str], since: datetime) -> Dict[str, list]:
         """Each input's start row at ``since`` - the newest row of any kind before it, as both full reads hand
         it back (the recorder's start-time statement) - for them all in one query over a window one
@@ -1310,6 +1446,34 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         return await get_instance(self.hass).async_add_executor_job(functools.partial(
             history.get_significant_states, self.hass, since, since + timedelta(microseconds=1), list(eids),
             include_start_time_state=True, significant_changes_only=False))
+
+    async def _batch_inputs(self, eids: List[str], since: datetime, end: datetime) -> None:
+        """This pass's input rows in at most two recorder queries instead of one an input (the owner, 2026-11-11:
+        "lets read things in 1 query"; 19 inputs at Home, most of the ~88 get_significant_states calls in a
+        two-minute profile): the inputs _input_states reads whole, from ``since`` with their start rows, in one;
+        the ones it reads on from its kept rows in another, from the earliest of their INPUT_OVERLAP_S edges -
+        each input then keeps only its rows from its own edge on, as its own read did. The same function and
+        options as the reads they replace; the daily audit (_input_states_full) still reads each input alone."""
+        self._input_rows = {}
+        whole, on = [], []
+        for eid in eids:
+            kept = self._input_cache.get(eid)
+            (whole if kept is None or kept[0] > since or kept[1] < since else on).append(eid)
+        recorder = get_instance(self.hass)
+
+        def read(frm, ids, start_row):
+            return recorder.async_add_executor_job(functools.partial(
+                history.get_significant_states, self.hass, frm, end, list(ids),
+                include_start_time_state=start_row, significant_changes_only=False))
+
+        if whole:
+            got = await read(since, whole, True)
+            self._input_rows.update({eid: (None, list(got.get(eid, []))) for eid in whole})
+        if on:
+            frm = (min(self._input_cache[eid][1] for eid in on) - timedelta(seconds=INPUT_OVERLAP_S)
+                   - timedelta(microseconds=1))
+            got = await read(frm, on, False)
+            self._input_rows.update({eid: (frm, list(got.get(eid, []))) for eid in on})
 
     async def _input_states_full(self, eid: str, domain: str, since: datetime, end: datetime) -> list:
         """The input's states read whole, as every pass did until 2026-11-09 - the audit _input_states is held to."""
@@ -1433,6 +1597,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         yield "last_processed", self.last_processed.isoformat() if self.last_processed else None
         yield "refiling", self.refiling
         yield "carry", self.carries
+        yield "channels", self.channels
         yield "generation", DETECTOR_GENERATION
 
     def _write_store(self) -> None:
@@ -1596,12 +1761,13 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             raw = {}
         await self.autonamer.async_load()
         self.fleet = Fleet.from_dict(raw.get("fleet"))
+        self.channels = raw.get("channels")           # before _refresh_config, which compares with it
         if orphans:
             self.fleet.carry_names(orphans)
         self.fleet.main.tz_offset_s = dt_util.now().utcoffset().total_seconds()
         # before the platforms, which leave out the loads that ARE a metered
-        # device; every pass resolves them again
-        await self._refresh_submeters()
+        # device; resolved again once a minute and on a registry change (_refresh_config)
+        await self._refresh_config()
         lp = raw.get("last_processed")
         self.last_processed = dt_util.parse_datetime(lp) if lp else None
         self.refiling = bool(raw.get("refiling")) or self.last_processed is None
@@ -1622,18 +1788,77 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         # a caught-up pass starts on the clock's minute (the owner, 2026-11-09), not a minute after
         # the last one ended, which made every pass's own length drift the schedule (65-80 s at Home)
         self.entry.async_on_unload(async_track_time_change(self.hass, self._on_minute, second=0))
+        # streaming: a step every STREAM_TICK_S (_tick), the stream's listener (_listen), a registry change resolved
+        self.entry.async_on_unload(async_track_time_interval(self.hass, self._tick, timedelta(seconds=STREAM_TICK_S)))
+        self.entry.async_on_unload(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed))
+        self.entry.async_on_unload(self._stop_listening)
+        # nothing runs until Home Assistant has started: its start waits for every task created during it, and the
+        # restart catch-up (_run chaining itself, a recorder slice a step) with the registry refreshes queued on the
+        # lock behind it held Home's start for the full 300 s bootstrap timeout (2026-11-26). Plain tasks, not
+        # background ones, so a stop still waits for a step instead of cancelling it under the lock (_final_write).
+        self.entry.async_on_unload(async_at_started(self.hass, self._started))
+
+    async def _started(self, _hass: HomeAssistant) -> None:
         self.hass.async_create_task(self.async_refresh())
+
+    def _running(self) -> bool:
+        return self.hass.state is CoreState.running and not self._stopping
+
+    @callback
+    def _stop_listening(self) -> None:
+        if self._unlisten is not None:
+            self._unlisten()
+            self._unlisten = None
+
+    @callback
+    def _registry_changed(self, _event) -> None:
+        # before the start every step refreshes the config anyway (_step); after it, one queued refresh covers every
+        # registry event before it runs
+        if self._running() and not self._config_pending:
+            self._config_pending = True
+            self.hass.async_create_task(self._refresh_config_locked())
+
+    async def _refresh_config_locked(self) -> None:
+        async with self._lock:                   # never under a step: it changes the detector's meters
+            self._config_pending = False         # an event from here on needs a refresh of its own
+            await self._refresh_config()
+
+    async def _refresh_config(self) -> None:
+        """What the assembly reads, resolved again: the Energy dashboard's site and its meters (which detection
+        reads, how they nest, which are waited for). At the start, once a minute (_minute) and on an entity
+        registry change - the minute pass did it every pass."""
+        try:
+            manager = await async_get_manager(self.hass)
+            self._site = energy_site(self.hass, manager.data)
+        except Exception:  # noqa: BLE001 - a missing dashboard is not an error
+            self._site = None
+        await self._refresh_submeters()
+        now = {n: sorted(k[len("power_"):] for k, v in m["fields"].items() if k.startswith("power_") and v)
+               for n, m in self.submeters.items()}
+        # learned: the channels that ever gave a reading (a detector holds all three phases, read or not)
+        learned = {n: [p for p, st in det.phases.items() if st.last_ts is not None] for n, det in self.fleet.subs.items()}
+        if channels_changed(self.channels, now, learned):
+            _LOGGER.warning("A meter's channels changed (%s); learning again, names kept",
+                            ", ".join(n for n in now if sorted((self.channels or {}).get(n) or []) != now[n]))
+            self._channels_reset = True
+        self.channels = now
+        self._resolve_memo = {}                      # the triples resolved again (_coherent_triple)
+        for name, meter in self.all_submeters.items():
+            if meter.get("ignored"):
+                self.fleet.subs.pop(name, None)     # left out on the settings page: as if never read
+        self.fleet.parents = {n: m.get("parent") for n, m in self.submeters.items()}
+        # not waited for: as the settings page says, and any meter the
+        # dashboard no longer resolves, whose detector is kept unread
+        self.fleet.horizon_skip = ({n for n, m in self.submeters.items() if m.get("horizon_skip")}
+                                   | (set(self.fleet.subs) - set(self.submeters)))
+        self.fleet.cadence_forced = {n: m["cadence"] for n, m in self.submeters.items() if m.get("cadence") is not None}
 
     @callback
     def _on_minute(self, _now) -> None:
-        """A pass at every minute of the clock, but never two at once: one still running skips
-        this minute. While catching up the passes chain by themselves (CATCH_UP_PASS_S)."""
-        if self._stopping or self.entry.pref_disable_polling:
+        """Every minute of the clock: the minute's work for the live stream (_minute)."""
+        if not self._running() or self.entry.pref_disable_polling:
             return
-        if self._lock.locked():
-            _LOGGER.debug("The last pass is still running; skipping this minute's")
-            return
-        self.hass.async_create_task(self.async_refresh())
+        self.hass.async_create_task(self._minute())
 
     async def async_reset(self, forget_names: bool = False) -> None:
         """Forget everything learned and start the backfill again.
@@ -1657,6 +1882,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                 self.carries = {}               # owed to names that are gone
             self.autonamer.reset(forget_names)
             self.fleet = Fleet()
+            self._livepower = LivePower()
             self.fleet.carry_names(orphans)
             self.fleet.main.tz_offset_s = dt_util.now().utcoffset().total_seconds()
             self.last_processed = None
@@ -1686,139 +1912,332 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             await self._persist(force=True)
 
     async def _run(self) -> None:
+        """One step of detection (_step): the coordinator's update, called every STREAM_TICK_S by _tick. Never
+        two at once: a step still running skips the tick."""
         if self._lock.locked() or not self.enabled:
             return
         async with self._lock:
+            before = self.last_processed
             try:
-                self.update_interval = None      # the clock starts the next one (_on_minute)...
-                began = time.monotonic()
-                try:
-                    await asyncio.wait_for(get_instance(self.hass).async_block_till_done(), RECORDER_FLUSH_S)
-                except asyncio.TimeoutError:
-                    _LOGGER.debug("The recorder did not drain in %.0f s; this pass waits a minute", RECORDER_FLUSH_S)
-                    return
-                flushed = time.monotonic() - began
-                now = dt_util.utcnow()
-                start = self.last_processed or (now - timedelta(days=DETECTION_BACKFILL_DAYS))
-                end = min(now, start + timedelta(hours=DETECTION_SLICE_HOURS))
-                # where read_s goes, step by step (2026-11-09: ~2 s a pass on Home's Yellow)
-                marks = [time.monotonic()]
-                await self._prefetch(start, end)
-                marks.append(time.monotonic())
-                samples = await self._derive_load(start, end)
-                marks.append(time.monotonic())
-                # the arrays, for telling a cloud from a load switching
-                self.solar = await self._resolve_solar()
-                generation = _sum_phases([(await self._read(start, end, fields))[0] for fields in self.solar])
-                marks.append(time.monotonic())
-                # after the sum, not before: where the inverter is added back the
-                # grid meter is the circuit every household watt flows through,
-                # so its VAr is the one that steps when a load switches
-                q = await self._reactive_series(start, end, samples)
-                marks.append(time.monotonic())
-                pv: Dict[str, Dict[float, float]] = {}
-                for p, target in samples.items():
-                    if generation.get(p):
-                        pv[p] = _align(generation[p], target)
-                for p, rows in samples.items():
-                    if p in self.fleet.main.phases:
-                        # a reading that never exports is the house alone, and
-                        # the house cannot draw less than nothing. Kept, and
-                        # saved, where a pass is too short to say: "can't tell"
-                        # read as "no" switched the guard off on every live pass.
-                        # Not a meter's, though it is as house-side: what the
-                        # guard brings - runs the reading cannot carry end
-                        # unseen - assumes a reading many loads share, and Home's
-                        # office plug, its computer's draw sagging under its
-                        # runs, filed 364 sessions of its own in ten days for
-                        # 827 (the unify audit's R6, 2026-10-03)
-                        verdict = carries_generation(rows)
-                        if verdict is not None:
-                            self.fleet.main.phases[p].floor_zero = verdict is False
-                for p in list(pv):
-                    verdict = carries_generation(samples[p])
-                    if verdict is not None:
-                        self.pv_visible[p] = verdict
-                    if self.pv_visible.get(p) is False:
-                        pv.pop(p)         # this reading never sees the sun; leave its steps alone
-                for p, arr in self.array_in_house.items():
-                    if p in samples:
-                        pv[p] = arr       # ...but a house built with the inverter added has it in
-                await self._refresh_submeters()
-                marks.append(time.monotonic())
-                for name, meter in self.all_submeters.items():
-                    if meter.get("ignored"):
-                        self.fleet.subs.pop(name, None)     # left out on the settings page: as if never read
-                self.fleet.parents = {n: m.get("parent") for n, m in self.submeters.items()}
-                # not waited for: as the settings page says, and any meter the
-                # dashboard no longer resolves, whose detector is kept unread
-                self.fleet.horizon_skip = ({n for n, m in self.submeters.items() if m.get("horizon_skip")}
-                                           | (set(self.fleet.subs) - set(self.submeters)))
-                self.fleet.cadence_forced = {n: m["cadence"] for n, m in self.submeters.items() if m.get("cadence") is not None}
-                sub_samples, sub_q = {}, {}
-                for name, meter in self.submeters.items():
-                    ss, sq = await self._read(start, end, meter["fields"], name)
-                    if ss:
-                        sub_samples[name], sub_q[name] = ss, sq
-                marks.append(time.monotonic())
-                # the recorder's start-of-window row is a copy, not a reading - see
-                # without_window_start; the sums above needed it, the detector must not
-                samples = without_window_start(samples, start.timestamp())
-                sub_samples = {n: without_window_start(s, start.timestamp()) for n, s in sub_samples.items()}
-                single = {n: self.holds_one_device(n) for n in self.submeters}
-                switches, numbers, inputs = await self._read_inputs(start, end)
-                read = time.monotonic()
-                marks.append(read)
-                read_parts = {k: round(b - a, 2) for k, a, b in zip(
-                    ("prefetch", "load", "solar", "reactive", "meters_found", "meters_read", "inputs"), marks, marks[1:])}
-                self._pass_rows = None
-                self.fleet.wait_cap_s = self.meter_wait_s
-                job = functools.partial(
-                    self.fleet.process, samples, sub_samples, q, sub_q, end.timestamp(), pv,
-                    dict(self.q_quantum), single, switches or None, numbers or None,
-                    inputs or None, {n: dict(v) for n, v in self.sub_q_quantum.items()}, self.volts or None,
-                )
-                if self._profiler is not None:
-                    job = functools.partial(_profiled, self._profiler, job)
-                await self.hass.async_add_executor_job(job)
-                detected = time.monotonic()
-                self.last_pass = {"flush_s": round(flushed, 2), "read_s": round(read - began, 1), "detect_s": round(detected - read, 1),
-                                  "hours": round((end - start).total_seconds() / 3600.0, 2), "read_parts": read_parts}
-                self.samples_read += sum(len(rows) for rows in samples.values())
-                self._update_live_power(end.timestamp())
-                self.last_processed = end
-                self.caught_up = end >= now - timedelta(minutes=1)
-                self.last_run = now
-                # what the event loop itself spends after detection (2026-11-09, Home's freezes)
-                live = time.monotonic()
-                self.last_pass["live_s"] = round(live - detected, 2)
-                await self._persist()
-                self.last_pass["persist_s"] = round(time.monotonic() - live, 2)
-                listeners = time.monotonic()
-                if self._profiler is not None:
-                    self._timed_update_listeners()
-                else:
-                    self.async_update_listeners()
-                self.last_pass["listeners_s"] = round(time.monotonic() - listeners, 2)
-                if self.caught_up and self.refiling:
-                    self.refiling = False
-                    # the ten days re-read are the named loads' history now
-                    self.entry.async_create_background_task(
-                        self.hass, self._rewrite_named(), f"{DOMAIN} rewrite statistics")
-                if not self.caught_up:
-                    # ...but behind, keep slicing without waiting for it
-                    self.update_interval = timedelta(seconds=CATCH_UP_PASS_S)
-                dashboard = time.monotonic()
-                try:
-                    await self.autonamer.async_dashboard()      # a new name is on the Energy dashboard now
-                except Exception:  # noqa: BLE001 - the dashboard list must not stop detection
-                    _LOGGER.exception("Energy dashboard list failed")
-                self.last_pass["dashboard_s"] = round(time.monotonic() - dashboard, 2)
-                self.last_pass["total_s"] = round(time.monotonic() - began, 1)
-                if self._profiler is not None:
-                    await self._profile_pass_done()
+                await self._step()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Load detection run failed")
+        # catching up (a gap the recorder fills a slice a step): the next slice at once, not at the next tick - at
+        # STREAM_TICK_S 5 s a ten-day backfill's 240 slices would otherwise wait 20 min on the ticks alone
+        if not self._live and not self._stopping and self.last_processed is not None and self.last_processed != before:
+            self.hass.async_create_task(self._run())
+
+    async def _step(self) -> None:
+        """The readings since last_processed into the detector (streaming pipeline, step 2 - the minute pass is
+        gone, the owner 2026-11-11). Live - the stream has listened since before last_processed - the window is
+        everything up to STREAM_SETTLE_S ago, from the stream's buffer, ingested and run (advance) in one
+        executor job; the minute timer settles it (_minute). Otherwise a gap - a fresh start, the stretch a
+        restart missed - read from the recorder a slice at a time and closed like a pass (process), as the
+        backfill always was. Both assemble their window with the same code (_assemble)."""
+        began = time.monotonic()
+        now = dt_util.utcnow()
+        start = self.last_processed or (now - timedelta(days=DETECTION_BACKFILL_DAYS))
+        live = self._listen_from is not None and start.timestamp() >= self._listen_from
+        self._live = live
+        if live:
+            end = now - timedelta(seconds=STREAM_SETTLE_S)
+            end = dt_util.utc_from_timestamp(self._stream.quiet_end(start.timestamp(), end.timestamp(),
+                                                                    self._wanted, COMBINE_SETTLE_S))
+            if end <= start:
+                return
+            rows = self._stream.window(start.timestamp(), end.timestamp(), self._wanted)
+        else:
+            try:
+                await asyncio.wait_for(get_instance(self.hass).async_block_till_done(), RECORDER_FLUSH_S)
+            except asyncio.TimeoutError:
+                _LOGGER.debug("The recorder did not drain in %.0f s; the gap waits", RECORDER_FLUSH_S)
+                return
+            await self._refresh_config()             # every slice, as every pass did: a reset's new fleet too
+            end = min(now, start + timedelta(hours=DETECTION_SLICE_HOURS))
+            rows = await self._recorder_rows(start, end, self._wanted)
+        read = time.monotonic()
+        switches, numbers, inputs = await self._read_inputs(start, end)
+        for _ in range(3):
+            self._pass_rows = (start, end, rows)
+            self._missing = set()
+            self.fleet.wait_cap_s = self.meter_wait_s
+            job = functools.partial(self._hot, start, end, switches, numbers, inputs, settle=not live)
+            if self._profiler is not None:
+                job = functools.partial(_profiled, self._profiler, job)
+            fed = await self.hass.async_add_executor_job(job)
+            if fed:
+                break
+            # an entity the window has no rows for: the recorder's, for this window, and listened to from now on
+            rows = {**rows, **await self._recorder_rows(start, end, self._missing)}
+            self._listen()
+        self._pass_rows = None
+        self._write_live()
+        detected = time.monotonic()
+        self.last_pass = {"live": live, "read_s": round(read - began, 3), "detect_s": round(detected - read, 3),
+                          "hours": round((end - start).total_seconds() / 3600.0, 4),
+                          "late_dropped": sum(self._stream.late.values())}
+        self.last_processed = end
+        self.last_run = now
+        if live:
+            self.caught_up = True
+            self._write_running(end.timestamp())
+            if self._profiler is not None:
+                await self._profile_pass_done()
+            return
+        # a gap slice closes like a pass did: the live figures, the save, the entities, the dashboard list
+        self.caught_up = end >= now - timedelta(minutes=1)
+        if self._listen_from is None:
+            self._listen()
+        await self._persist()
+        self.async_update_listeners()
+        if self.caught_up and self.refiling:
+            self.refiling = False
+            # the ten days re-read are the named loads' history now
+            self.entry.async_create_background_task(self.hass, self._rewrite_named(), f"{DOMAIN} rewrite statistics")
+        if self._profiler is not None:
+            await self._profile_pass_done()
+
+    def _hot(self, start: datetime, end: datetime, switches, numbers, inputs, settle: bool) -> bool:
+        """The executor job of a step: the window assembled (_assemble) and fed to the detector (Fleet.ingest),
+        the stream run up to its end (Fleet.advance) - and for a gap, closed like a pass (Fleet.settle). False,
+        and nothing fed, when the window lacked an entity's rows (_missing): _step reads them and calls again."""
+        got = self._assemble(start, end)
+        if self._missing:
+            return False
+        samples, sub_samples, q, sub_q, pv = got
+        single = {n: self.holds_one_device(n) for n in self.submeters}
+        self.samples_read += sum(len(rows) for rows in samples.values())
+        until = self.fleet.ingest(samples, sub_samples, q, sub_q, end.timestamp(), pv, dict(self.q_quantum), single,
+                                  switches or None, numbers or None, inputs or None,
+                                  {n: dict(v) for n, v in self.sub_q_quantum.items()},
+                                  # the voltages less the recorder's start-of-window copy, as the power (INS-40): a
+                                  # copy at every pass's start sat in the medians of the steps beside it (_volts_at)
+                                  {n: without_window_start(v, start.timestamp()) for n, v in self.volts.items()} or None)
+        self.fleet.advance(until)
+        # every step, live too (streaming spec step 4): each part of it runs only when its input changed - the
+        # successors when a filing moved the library, the edges' trim and the pairs' ageing once an hour
+        self.fleet.settle(until)
+        # live power by energy since each load's last write, on the data's clock; a gap slice writes them all.
+        # Accrued and checked every LIVE_WRITE_MIN_S of data, as often as a write can come anyway: an open run's
+        # energy is its level times the time, and a filed run brings all of its own, either way - every step it
+        # walked the named loads for 2.4 s of CPU per 2 min at Home (2026-11-12)
+        t = end.timestamp()
+        last = self.__dict__.get("_live_checked")
+        if settle or last is None or t - last >= LIVE_WRITE_MIN_S or t < last:
+            self._livepower.accrue(self.fleet, t)
+            self._live_due = self._livepower.due(self.fleet, t, force=settle)
+            self._live_checked = t
+        self._note_latency()
+        return True
+
+    def _assemble(self, start: datetime, end: datetime):
+        """L0: the window's readings as the detector takes them - the house per phase (grid + inverters), the
+        arrays' power at its readings, the reactive power, each meter's own readings - from _pass_rows, the same
+        for a live window and a gap. Returns (samples, sub_samples, q, sub_q, pv); _missing says what it lacked."""
+        samples = self._derive_load(start, end)
+        # the arrays, for telling a cloud from a load switching
+        self.solar = self._resolve_solar()
+        generation = _sum_phases([self._read(start, end, fields)[0] for fields in self.solar])
+        # after the sum, not before: where the inverter is added back the
+        # grid meter is the circuit every household watt flows through,
+        # so its VAr is the one that steps when a load switches
+        q = self._reactive_series(start, end, samples)
+        pv: Dict[str, Dict[float, float]] = {}
+        for p, target in samples.items():
+            if generation.get(p):
+                pv[p] = _align(generation[p], target)
+        for p, rows in samples.items():
+            if p in self.fleet.main.phases:
+                # a reading that never exports is the house alone, and
+                # the house cannot draw less than nothing. Kept, and
+                # saved, where a pass is too short to say: "can't tell"
+                # read as "no" switched the guard off on every live pass.
+                # Not a meter's, though it is as house-side: what the
+                # guard brings - runs the reading cannot carry end
+                # unseen - assumes a reading many loads share, and Home's
+                # office plug, its computer's draw sagging under its
+                # runs, filed 364 sessions of its own in ten days for
+                # 827 (the unify audit's R6, 2026-10-03)
+                verdict = carries_generation(rows)
+                if verdict is not None:
+                    self.fleet.main.phases[p].floor_zero = verdict is False
+        for p in list(pv):
+            verdict = carries_generation(samples[p])
+            if verdict is not None:
+                self.pv_visible[p] = verdict
+            if self.pv_visible.get(p) is False:
+                pv.pop(p)         # this reading never sees the sun; leave its steps alone
+        for p, arr in self.array_in_house.items():
+            if p in samples:
+                pv[p] = arr       # ...but a house built with the inverter added has it in
+        sub_samples, sub_q = {}, {}
+        for name, meter in self.submeters.items():
+            ss, sq = self._read(start, end, meter["fields"], name)
+            if ss:
+                sub_samples[name], sub_q[name] = ss, sq
+        # the recorder's start-of-window row is a copy, not a reading - see
+        # without_window_start; the sums above needed it, the detector must not
+        samples = without_window_start(samples, start.timestamp())
+        sub_samples = {n: without_window_start(v, start.timestamp()) for n, v in sub_samples.items()}
+        return samples, sub_samples, q, sub_q, pv
+
+    def _note_latency(self) -> None:
+        """Step latency: when each step was declared (now, at the end of the job that declared it) less when it
+        happened, over the last 2,000 steps of every detector; median, 90th percentile and most in step_latency."""
+        if not self._live:
+            return
+        wall, grew = time.time(), False
+        for meter, det in self.fleet.detectors():
+            for ph, st in det.phases.items():
+                seen = self._lag_seen.get((meter, ph))
+                # from the newest back to the last one seen: only what is new, not the whole list (up to 4,000)
+                # every second - that scan was 0.6 s of CPU per 2 min at Home (2026-11-12)
+                new = []
+                for d in reversed(st.declared):
+                    if seen is not None and d[0] <= seen:
+                        break
+                    new.append(d[0])
+                    if seen is None:
+                        break                        # the first job only marks where it starts
+                if new:
+                    self._lag_seen[(meter, ph)] = new[0]
+                    if seen is not None:
+                        self._lags.extend(wall - t for t in new)
+                        grew = True
+        if not grew:
+            return
+        del self._lags[:-2000]
+        if self._lags:
+            lags = sorted(self._lags)
+            self.step_latency = {"steps": len(lags), "p50_s": round(lags[len(lags) // 2], 1),
+                                 "p90_s": round(lags[int(len(lags) * 0.9)], 1), "max_s": round(lags[-1], 1)}
+
+    @callback
+    def _listen(self) -> None:
+        """Listen to every entity the assembly reads, and every input: their state changes go into the stream
+        (_on_state). Called again whenever the set grows; an entity first listened to now is seeded with its
+        current state, its value before the first window. Live once the recorder has filled everything before
+        listening began (_step)."""
+        inputs = set(self.entry.options.get(CONF_INPUT_ENTITIES) or [])
+        want = set(self._wanted) | inputs
+        if want == self._listening and self._unlisten is not None:
+            return
+        if self._unlisten is not None:
+            self._unlisten()
+        for eid in want - self._listening:
+            st = self.hass.states.get(eid)
+            if st is not None and eid not in inputs:
+                self._stream.seed(eid, st.last_updated_timestamp, st.state)
+        self._listening = want
+        self._unlisten = async_track_state_change_event(self.hass, sorted(want), self._on_state)
+        if self._listen_from is None:
+            self._listen_from = time.time()
+            self._stream.ran_to = self.last_processed.timestamp() if self.last_processed else None
+
+    @callback
+    def _on_state(self, event) -> None:
+        st = event.data.get("new_state")
+        if st is None:
+            return
+        eid = st.entity_id
+        if eid in self._input_ids:
+            self._input_buf.setdefault(eid, []).append(st)
+            self.__dict__.setdefault("_input_dirty", set()).add(eid)      # read at the next step (_read_inputs)
+        if eid in self._wanted:
+            self._stream.add(eid, st.last_updated_timestamp, st.state)
+
+    @property
+    def _input_ids(self) -> set:
+        return set(self.entry.options.get(CONF_INPUT_ENTITIES) or [])
+
+    @callback
+    def _tick(self, _now) -> None:
+        if not self._running() or self.entry.pref_disable_polling or self._lock.locked():
+            return
+        self._live = self._listen_from is not None and self.last_processed is not None \
+            and self.last_processed.timestamp() >= self._listen_from
+        # the step itself, not the coordinator's refresh around it: its timing, logging and debouncing every
+        # second for an update that never has data to hand (always_update=False; _run tells the entities itself)
+        self.hass.async_create_task(self._run())
+
+    async def _minute(self) -> None:
+        """Once a minute, the cold path of the live stream (streaming spec, step 4): the configuration, the save
+        (_persist, throttled as before), the entities but the named loads' power (written by each step, _write_live;
+        the library and detected-loads sensors' large attributes at most every LIBRARY_REFRESH_S, sensor.py), the
+        Energy dashboard list when what it lists changed (_dashboard_key; the hourly check writes it too), and
+        once a day the stream's audit. The detector settles in every step since step 4 (_hot)."""
+        if not self._live or self._lock.locked():
+            return
+        if self._channels_reset:                 # a meter's channels changed (_refresh_config): start again, names kept
+            self._channels_reset = False
+            await self.async_reset()
+            return
+        async with self._lock:
+            try:
+                end = self.last_processed
+                if end is None:
+                    return
+                await self._refresh_config()
+                began = time.monotonic()
+                await self._persist()
+                saved = time.monotonic()
+                # the entities hear once a minute what the steps since the last time did: the hours a base load's
+                # energy may gain over (BaseLoadEnergy) are those since then, not the last one-second step's
+                prev = self._settled_to if self._settled_to is not None else end.timestamp() - 60.0
+                self.last_pass = {**self.last_pass, "hours": round(max(0.0, end.timestamp() - prev) / 3600.0, 4)}
+                self._settled_to = end.timestamp()
+                self.async_update_listeners()
+                key = self._dashboard_key()
+                if key != self._dashboard_was:
+                    try:
+                        await self.autonamer.async_dashboard()      # a new name is on the Energy dashboard now
+                        self._dashboard_was = key
+                    except Exception:  # noqa: BLE001 - the dashboard list must not stop detection
+                        _LOGGER.exception("Energy dashboard list failed")
+                self.last_minute = {"persist_s": round(saved - began, 2), "total_s": round(time.monotonic() - began, 2)}
+                await self._audit_stream()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Load detection's minute work failed")
+
+    def _dashboard_key(self) -> tuple:
+        """What the Energy dashboard list is made of (AutoNamer.async_dashboard): every name with its energy and
+        power entities - one made after the name changes it again - the base loads, and whether detection has
+        caught up (the list waits for that)."""
+        names = self.fleet.entity_names()
+        return (tuple((n, self.energy_entity(n), self.power_entity(n)) for n in names),
+                tuple(sorted(self.base_load_keys(), key=str)), self.caught_up, self.refiling)
+
+    async def _audit_stream(self) -> None:
+        """Once a day (the first minute after 03:00 local), one hour of every entity the stream reads compared
+        with the recorder's rows for it (the owner, 2026-11-11): changes the recorder has and the stream never
+        handed on (missing), ones it handed on that the recorder does not have (extra), and the late ones it
+        dropped - counts in stream_audit, nothing corrected."""
+        local = dt_util.now()
+        day = local.date().isoformat()
+        if local.hour < 3 or self._audited_day == day:
+            return
+        end = dt_util.utcnow() - timedelta(minutes=5)
+        start = end - timedelta(hours=1)
+        if self._listen_from is None or start.timestamp() < self._listen_from:
+            return          # the hour must be one the stream listened to all of (the first, at Home, compared the
+                            # hour before the restart: 27,481 of 27,481 "missing", 2026-11-11)
+        self._audited_day = day
+        rec = await self._recorder_rows(start, end, self._wanted)
+        a, b = start.timestamp(), end.timestamp()
+        missing = extra = compared = 0
+        worst: Dict[str, int] = {}
+        for eid, rows in rec.items():
+            theirs = {round(float(r[COMPRESSED_STATE_LAST_UPDATED]), 3) for r in rows
+                      if a < float(r[COMPRESSED_STATE_LAST_UPDATED]) < b}
+            ours = {round(t, 3) for t in self._stream.fed.get(eid, []) if a < t < b}
+            compared += len(theirs)
+            m, x = len(theirs - ours), len(ours - theirs)
+            missing, extra = missing + m, extra + x
+            if m or x:
+                worst[eid] = m + x
+        self.stream_audit = {"at": end.isoformat(), "entities": len(rec), "compared": compared, "missing": missing,
+                             "extra": extra, "late_dropped": dict(self._stream.late),
+                             "worst": dict(sorted(worst.items(), key=lambda kv: -kv[1])[:5])}
 
     def _device_of(self, entity_id: Optional[str]) -> Optional[str]:
         """Which device publishes this entity, or None."""
@@ -1840,6 +2259,15 @@ class DetectionRunner(DataUpdateCoordinator[None]):
 
         A power-factor entity needs no current, so it counts as coherent on
         its own as long as it sits with the power."""
+        # resolved once per configuration (_refresh_config forgets it): registry and device lookups every step
+        # were 3.5 s of CPU per 2 min at Home (2026-11-12, 5,100 device_rows calls)
+        memo = self.__dict__.setdefault("_resolve_memo", {})
+        key = ("coherent", _triple_key(cfg, phase), phase)
+        if key not in memo:
+            memo[key] = self._coherent_triple_resolved(cfg, phase)
+        return memo[key]
+
+    def _coherent_triple_resolved(self, cfg: dict, phase: str) -> Optional[dict]:
         power = cfg.get(f"power_{phase}")
         home = self._device_of(power)
         if not power:
@@ -1878,6 +2306,13 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         current entity, which is what keeps an inverter's output amps with
         its output watts rather than pairing them across its input.
         """
+        memo = self.__dict__.setdefault("_resolve_memo", {})
+        key = ("beside", _triple_key(cfg, phase), phase)
+        if key not in memo:
+            memo[key] = self._triple_beside_the_amps_resolved(cfg, phase)
+        return memo[key]
+
+    def _triple_beside_the_amps_resolved(self, cfg: dict, phase: str) -> Optional[dict]:
         volts, amps = cfg.get(f"voltage_{phase}"), cfg.get(f"current_{phase}")
         if not (volts and amps):
             return None
@@ -1890,17 +2325,23 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         return {f"power_{phase}": power, f"voltage_{phase}": volts,
                 f"current_{phase}": amps, f"pf_{phase}": None, f"var_{phase}": self._var_on(device, phase, power)}
 
-    async def _reactive_series(self, start: datetime, end: datetime,
+    def _reactive_series(self, start: datetime, end: datetime,
                                targets: Dict[str, list]) -> Dict[str, Dict[float, float]]:
         """Reactive VAr at each of ``targets``' sample times.
 
         Taken from whichever role publishes a coherent triple - the load's
         own first, since that is the circuit the loads are in, and the grid
-        meter after it. At home only the grid meter has volts and amps, and
-        that is fine: every watt the house draws flows through it, so the
-        CHANGE in its reactive power when something switches is the load's
-        own, even though the level is mostly the inverter's grid support.
-        Kozolec has the triple on the load side itself.
+        meter after it. Kozolec has the triple on the load side itself; at
+        Home only the grid meter has volts and amps. The grid meter's CHANGE
+        in reactive power when something switches is the load's own only
+        where the grid carried the whole step - a PV inverter that does not
+        follow the load (Home's SolarEdge) leaves it so, even though the
+        level is mostly the inverter's grid support. It is NOT true where an
+        inverter feeds the house beside the grid and follows the load: Dom's
+        Deye hybrid, its battery covering the house, takes part or all of a
+        step and its reactive with it (the boiler read -28 to +35 degrees by
+        evening, 2026-11-16). So a step's angle is trusted the less the more
+        the inverters moved across it (detect.ANGLE_GRADED, PhaseState).
 
         Nothing is returned when no role can offer one, which is honest: no
         power factor beats a fabricated one."""
@@ -1915,7 +2356,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                 triple = self._coherent_triple(cfg, phase) or self._triple_beside_the_amps(cfg, phase)
                 if triple is None:
                     continue
-                series = await self._read_raw(start, end, triple)
+                series = self._read_raw(start, end, triple)
                 power_rows = series.get(("power", phase)) or []
                 if not carries_load(power_rows):
                     continue          # coherent, but nothing flows through it
@@ -1943,8 +2384,11 @@ class DetectionRunner(DataUpdateCoordinator[None]):
                 break
         return out
 
-    async def _read_raw(self, start: datetime, end: datetime, cfg: dict) -> Dict[tuple, list]:
-        """Every configured field of one role as (kind, phase) -> rows."""
+    def _read_raw(self, start: datetime, end: datetime, cfg: dict) -> Dict[tuple, list]:
+        """Every configured field of one role as (kind, phase) -> rows, from the window's rows (_window_rows: the
+        stream's buffer live, the recorder for a gap). An entity the window has no rows for at all is asked for
+        (``_missing``), and the window is assembled again once it has them (_step); every entity asked for is
+        listened to from then on (``_wanted``)."""
         entities = {}
         for p in PHASES:
             for kind in ("power", "pf", "va", "current", "voltage", "var"):
@@ -1954,14 +2398,10 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         if not entities:
             return {}
         ids = list(dict.fromkeys(entities.values()))
+        self._wanted.update(ids)
         pre = self._pass_rows
-        if pre is not None and pre[0] == start and pre[1] == end:
-            states = {e: pre[2][e] for e in ids if e in pre[2]}
-            missing = [e for e in ids if e not in pre[2]]
-        else:
-            states, missing = {}, ids
-        if missing:
-            states.update(await get_instance(self.hass).async_add_executor_job(_fetch, self.hass, start, end, missing))
+        states = pre[2] if pre is not None and pre[0] == start and pre[1] == end else {}
+        self._missing.update(e for e in ids if e not in states)
         series: Dict[tuple, list] = {}
         for key, eid in entities.items():
             # History is fetched with no_attributes, so the unit comes from the
@@ -1978,26 +2418,14 @@ class DetectionRunner(DataUpdateCoordinator[None]):
             series[key] = rows
         return series
 
-    async def _prefetch(self, start: datetime, end: datetime) -> None:
-        """A live pass's readings of every meter it reads, in ONE recorder query:
-        one query a meter was ~37 a minute at Home and most of read_s's 2.6 s
-        (2026-10-30). Only for a short window - a backfill slice reads meter by
-        meter, so the memory is one meter's six hours at a time. What it misses
-        _read_raw fetches as before."""
-        self._pass_rows = None
-        if end - start > timedelta(minutes=PREFETCH_MAX_MIN):
-            return
-        ids = []
-        for cfg in [self.config, *(self.solar or []), *(m.get("fields") or {} for m in self.submeters.values())]:
-            for p in PHASES:
-                for kind in ("power", "pf", "va", "current", "voltage", "var"):
-                    eid = (cfg or {}).get(f"{kind}_{p}")
-                    if eid:
-                        ids.append(eid)
-        ids = list(dict.fromkeys(ids))
-        if ids:
-            rows = await get_instance(self.hass).async_add_executor_job(_fetch, self.hass, start, end, ids)
-            self._pass_rows = (start, end, rows)
+    async def _recorder_rows(self, start: datetime, end: datetime, ids) -> Dict[str, list]:
+        """The recorder's rows of ``ids`` over the window, in ONE query (_fetch), every id present - one with
+        no rows at all as an empty list, so it is not asked for again."""
+        ids = sorted(set(ids))
+        if not ids:
+            return {}
+        got = await get_instance(self.hass).async_add_executor_job(_fetch, self.hass, start, end, ids)
+        return {e: list(got.get(e, [])) for e in ids}
 
     def _unit_of(self, entity_id: str) -> Optional[str]:
         state = self.hass.states.get(entity_id)
@@ -2008,19 +2436,46 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         entry = er.async_get(self.hass).async_get(entity_id)
         return getattr(entry, "unit_of_measurement", None) if entry else None
 
-    def _update_live_power(self, processed_to: float) -> None:
-        """Watts each named load draws as of the data just processed - live,
-        see LIVE_NAME_SHARE: its open runs from the moment their start is
-        declared, plus the runs that began and ended within the stretch,
-        spread over it.
+    @callback
+    def listen_live(self, name: str, write: Callable[[], None]) -> Callable[[], None]:
+        """A named load's power entity is written when its live power is (_write_live), not with the others."""
+        self._live_writers[name] = write
+        return lambda: self._live_writers.pop(name, None)
 
-        The denominator is the span of DATA processed, not wall-clock time.
-        During the backfill a single pass covers six hours of history in a
-        few seconds, and dividing that energy by the few seconds would report
-        megawatts."""
-        since, self._mark_ts = self._mark_ts, processed_to
-        span = processed_to - since if since is not None else 0.0
-        self.live_power = self.fleet.live_power(processed_to, span, self._live_marks, self._live_shown)
+    @callback
+    def listen_running(self, write: Callable[[], None]) -> Callable[[], None]:
+        """An entity showing what is running is written when that changes (_write_running), as well as each minute."""
+        key = id(write)
+        self._running_writers[key] = write
+        return lambda: self._running_writers.pop(key, None)
+
+    @callback
+    def _write_running(self, now_ts: float) -> None:
+        """After a live step: when the loads running (Fleet.running - their names and pairs) changed, write the
+        entities that show them at once. With the minute's update alone, a load showed up to 60 s after its
+        run opened - on top of the declaring lag (Hiša's floor heating, 2026-12-01: 80-140 s, INS-39)."""
+        if not self._running_writers:
+            return
+        try:
+            seen = frozenset((r["name"], r["ref"]) for r in self.fleet.running(now_ts))
+        except Exception:  # noqa: BLE001 - showing it late must never stop detection
+            _LOGGER.exception("Running loads not worked out")
+            return
+        if seen == self._running_was:
+            return
+        self._running_was = seen
+        for write in list(self._running_writers.values()):
+            write()
+
+    @callback
+    def _write_live(self) -> None:
+        """The live powers a step found due (LivePower.due) into live_power and their entities."""
+        due, self._live_due = self._live_due, {}
+        for name, watts in due.items():
+            self.live_power[name] = watts
+            write = self._live_writers.get(name)
+            if write is not None:
+                write()
 
     def _learn_q_quantum(self, key, series: Dict[tuple, list], phase: str) -> Optional[float]:
         """The apparent power one quantum of the amps behind a channel's
@@ -2039,12 +2494,18 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         if not (amps and volts):
             return None
         steps = self._amp_steps.setdefault(key, [])
-        steps.extend(abs(b - a) for (_, a), (_, b) in zip(amps, amps[1:]) if b != a)
-        del steps[:-AMP_STEP_MEMORY]
-        dq = quantum_of_steps(steps)
+        new = [abs(b - a) for (_, a), (_, b) in zip(amps, amps[1:]) if b != a]
+        memo = self.__dict__.setdefault("_dq_memo", {})
+        if new or key not in memo:
+            # worked out again only when the amps stepped: a one-second window rarely holds a step, and every
+            # channel's quantum from its whole memory every step was 0.8 s of CPU per 2 min at Home (2026-11-12)
+            steps.extend(new)
+            del steps[:-AMP_STEP_MEMORY]
+            memo[key] = quantum_of_steps(steps)
+        dq = memo[key]
         return dq * _median([v for _, v in volts]) if dq else None
 
-    async def _read(self, start: datetime, end: datetime, cfg: dict, meter: Optional[str] = None):
+    def _read(self, start: datetime, end: datetime, cfg: dict, meter: Optional[str] = None):
         """(watts per phase, reactive VAr per phase) over the window - and,
         for a ``meter`` below the grid, what its amps resolve, as the grid's
         (_learn_q_quantum).
@@ -2052,7 +2513,7 @@ class DetectionRunner(DataUpdateCoordinator[None]):
         The VAr here is only ever derived from readings that sit on one
         device; a role whose watts and amps come from different meters gets
         none, and ``_reactive_series`` finds it a proper source instead."""
-        series = await self._read_raw(start, end, cfg)
+        series = self._read_raw(start, end, cfg)
         samples = {p: series[("power", p)] for p in PHASES if series.get(("power", p))}
         if not samples:
             return {}, {}
@@ -2101,3 +2562,84 @@ def _fetch(hass, start, end, entity_ids):
         no_attributes=True,
         compressed_state_format=True,
     )
+
+
+def _triple_key(cfg: dict, phase: str) -> tuple:
+    """What a phase's triple is resolved from: its own fields' entity ids. Not the whole configuration - it holds
+    lists (Home's detection options), and a key of it could not be hashed: every step failed, 2026-11-12."""
+    return tuple(cfg.get(f"{kind}_{phase}") for kind in ("power", "pf", "va", "voltage", "current", "var"))
+
+
+class _Stream:
+    """The configured sensors' state changes as they come (streaming pipeline, step 2), kept until their window
+    has run. A window reads as the recorder answers _fetch - its rows in time order, and the newest before start
+    stamped at start (the start-of-window row the sums need and without_window_start drops) - so a window from
+    here and one from the recorder assemble the same readings; but over (start, end], not the recorder's open
+    (start, end): a row stamped exactly at a boundary belonged to neither window there and was lost. A change
+    stamped at or before the end of the last window run is too late for it: dropped and counted (``late``)."""
+
+    def __init__(self) -> None:
+        self.rows: Dict[str, list] = {}         # entity -> [(ts, state)], in time order, after the last window
+        self.last: Dict[str, tuple] = {}        # entity -> (ts, state) as of the last window's end
+        self.ran_to: Optional[float] = None     # the end of the last window run
+        self.late: Dict[str, int] = {}          # entity -> changes dropped for coming in behind their window
+        self.fed: Dict[str, list] = {}          # entity -> the stamps of the rows windows handed on (the audit's)
+
+    def seed(self, eid: str, ts: float, state: str) -> None:
+        """What an entity reads as listening to it starts: its value before the first window."""
+        if eid not in self.last and not self.rows.get(eid):
+            self.last[eid] = (ts, state)
+
+    def add(self, eid: str, ts: float, state: str) -> None:
+        if self.ran_to is not None and ts <= self.ran_to:
+            self.late[eid] = self.late.get(eid, 0) + 1
+            return
+        rows = self.rows.setdefault(eid, [])
+        if rows and ts < rows[-1][0]:
+            bisect.insort(rows, (ts, state))      # a reading stamped behind one already here: put in order
+        else:
+            rows.append((ts, state))
+
+    def quiet_end(self, start: float, end: float, ids, settle_s: float) -> float:
+        """``end``, or just before it where it would cut an update in two: readings less than ``settle_s`` apart
+        are one update (a meter's phases and its inverter in one poll), and the house sum keeps only its last
+        (combine's settle_s) - which it can only do with the whole update in one window. A window ending inside
+        one summed its first half alone (the grid meter's reading without the inverter's, 14 ms apart). The
+        update goes whole into the next window; ``start`` where no end before it is quiet."""
+        stamps = sorted(t for eid in ids for t, _ in (self.rows.get(eid) or []) if end - settle_s < t <= end + settle_s)
+        if not stamps:
+            return end
+        cut = stamps[0]
+        earlier = sorted((t for eid in ids for t, _ in (self.rows.get(eid) or []) if start < t < cut), reverse=True)
+        for t in earlier:
+            if cut - t >= settle_s:
+                break
+            cut = t
+        return max(start, cut - 1e-6)
+
+    def window(self, start: float, end: float, ids, keep_fed_s: float = 7200.0) -> Dict[str, list]:
+        """Every id's rows over (start, end) as compressed states - a start row first where one is known - and
+        the window marked run: what is in it moves into ``last``."""
+        out: Dict[str, list] = {}
+        for eid in ids:
+            rows = self.rows.get(eid) or []
+            k = j = 0
+            while k < len(rows) and rows[k][0] <= end:
+                k += 1
+            before = self.last.get(eid)
+            while j < k and rows[j][0] <= start:
+                before = rows[j]
+                j += 1
+            got = []
+            if before is not None and before[0] <= start:
+                got.append({COMPRESSED_STATE_LAST_UPDATED: start, COMPRESSED_STATE_STATE: before[1]})
+            got += [{COMPRESSED_STATE_LAST_UPDATED: t, COMPRESSED_STATE_STATE: v} for t, v in rows[j:k]]
+            out[eid] = got
+            if k:
+                self.last[eid] = rows[k - 1]
+                fed = self.fed.setdefault(eid, [])
+                fed.extend(t for t, _ in rows[j:k])
+                del fed[:bisect.bisect_left(fed, end - keep_fed_s)]
+                self.rows[eid] = rows[k:]
+        self.ran_to = end if self.ran_to is None else max(self.ran_to, end)
+        return out

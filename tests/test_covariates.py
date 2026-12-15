@@ -195,5 +195,18 @@ def test_t_crit_matches_students_t():
         assert math.isclose(C.t_crit(df, p), want, rel_tol=tol), (df, p, C.t_crit(df, p), want)
 
 
+def test_forecast_temperatures_cover_the_hour_under_way():
+    h = 3600.0
+    top = 100 * h                                                   # the hour under way
+    pts = [(top + h, 8.0), (top + 2 * h, 6.0)]                      # an hourly forecast starts at the next hour
+    keys = [top, top + h, top + 2 * h]
+    assert top not in C.interpolate_hourly(pts, keys)               # what made today's figure always unknown
+    got = C.interpolate_hourly(C.with_current_point(pts, 10.0, top), keys)
+    assert got[top] == 10.0 and got[top + h] == 8.0
+    assert C.with_current_point(pts, None, top) == pts              # no reading: unchanged
+    early = [(top - h, 9.0)] + pts
+    assert C.with_current_point(early, 10.0, top) == early          # a point at or before the hour already covers it
+
+
 if __name__ == "__main__":
     run_main(globals())

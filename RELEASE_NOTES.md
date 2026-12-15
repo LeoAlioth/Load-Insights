@@ -1,5 +1,33 @@
 # Release Notes
 
+## 0.5.3
+
+### New Features
+
+- **A solar forecast corrected for snow on the panels.** The forecast the SOC planning reads now accounts for snow: Open-Meteo's snowfall, snow depth, temperature and sunshine drive a panel snow-cover model (the one pvlib uses: a snowfall covers the panels, the cover slides off in sun and thaw), and the panels' own output over the last daylight hours checks it - output collapsed under snow sets the cover, full output clears it, and any other gap from the forecast follows the measurement for a few hours before fading. Hours with the battery full or the MPPTs limiting never count as a shortfall. New sensors *Solar forecast today / today remaining / tomorrow / day 2-4 / power now* carry it in the Open-Meteo forecast's shape (`wh_hours`, with the raw forecast, the cover and the reason beside it), *Usable solar today / tomorrow / day 2-4* the part the house and the pack can take, and Load Insights can be picked as the PV source's forecast in the Energy dashboard. A new *Solar forecast* options page switches it off, picks the forecast entries to correct and the entities that say the PV is limited. On by default; with no weather the forecast passes through unchanged and says why.
+
+- **The target SOC never falls below the minimum SOC.** With a sunny week ahead the *Target SOC* (room left for the sun) could come out below the *Minimum SOC* (what the pack needs to get through the next dip): on an off-grid site, target 11 % against a minimum of 16 %. The target is now held at least *Target SOC above minimum* points (SOC planning page, 5 by default) above the minimum; the unheld figure stays in its `raw_value` attribute, and `held_by_minimum` says when it was raised.
+
+- **Extra room for the sun.** The *Target SOC* now leaves *Extra room for the sun* (SOC planning page, 10 % by default) below the figure the forecast gives, so a sunnier day than forecast still finds room in the pack; the target then stays at least *Target SOC above minimum* above the minimum, and always between 0 and 100 %. The default lowers every site's target by 10 points; set it to 0 for the earlier figure.
+
+- **A grid-tied site keeps room for the sun in a dull week.** The new *Hold the target above the minimum SOC* option (SOC planning page) says what the target is held above. Off, the default: only the floor plus *Target SOC above minimum*, since the grid carries the dull spell; a week of short sun no longer lifts the target to 100 % and fills the pack from the grid. On, as before this version: the minimum SOC, so the pack alone gets through the next dull spell - turn it on for an off-grid site. The target's `held_by` attribute says what held it (`minimum`, `floor`, or none).
+
+- **Cap the minimum SOC.** The *Minimum SOC* sensor adds the deepest stretch of the forecast to the floor, and in a dull month that can be several packs deep: on a site with a 20 kWh battery, November's 172 kWh shortfall over five days read 872 %. The new *Cap the minimum SOC* option on the SOC planning page holds it between 0 and 100 %, or the *Target SOC* when that is lower, since the pack must keep that room free for the sun. The sensor's `raw_value` attribute keeps the uncapped figure and `capped_by` says what held it (`100`, `target`, `0`, or none). Off by default, so nothing changes until you turn it on.
+
+### Fixes
+
+- **A load on a meter is offered for naming even when one of its runs was named on the grid.** A meter's load was left off the naming page whenever the grid's look-alike of it had a name, even when that look-alike held only one stray run of it: Home's dryer heater, 325 runs on its own plug, never showed up because a grid load named after the oven had taken one of them. The grid's named look-alike now hides it only when it holds at least half of its runs.
+
+- **The house includes your solar even when no inverter is set up.** Without an inverter on the *Inverters* page the house was taken as the grid meter alone, so on a sunny day it read below zero (the *house reading negative* repair) and the loads were measured against the wrong figure. The Energy dashboard's solar source now stands in for the inverter: its per-phase power where its device publishes one, else the dashboard's solar power spread evenly over the grid's phases. A grid meter on the same device as the inverter (SolarEdge's M1) is never taken for the array. An inverter set up on the page still wins, so nothing changes where one is.
+
+### Improvements
+
+- **Detection follows the meters as they change, not once a minute.** Load Insights read everything the meters recorded once a minute, from the recorder - one query per meter and input, every minute - so a load was seen up to a minute and a pass after it switched. It now listens to the meters' own updates and works through them every second, a second behind; the recorder is read only to fill what it missed (the first start, the time a restart took). The detector works on exactly the same readings as before - the same loads, runs and names. The other sensors are updated once a minute, the library's large attributes at most every ten minutes, and the Energy dashboard's list of loads when a name comes, goes or changes.
+
+- **A named load's power is its real average, written as it changes.** It was a snapshot once a minute: a short pulse read either nothing or its full watts, and a pulse seen running was counted again when it finished, so a pulsing load such as an incubator read up to three-quarters too high. Each load's power is now the energy it drew since its last update divided by the time since, every run counted once, updated within 5 seconds of a change and at least once a minute. On a replay of a day at Home the incubator's power added up to the energy its runs were filed with (+0.1 %; the cap that keeps a load from reading far above its own size takes about a tenth off). The diagnostics show how far behind the steps are declared (`step_latency`) and, once a day, how the stream compared with the recorder over an hour (`stream_audit`).
+
+---
+
 ## 0.5.2
 
 ### New Features

@@ -165,6 +165,17 @@ CHANGE_DRIVEN_MIN_GAPS = 100
 # and 1.0 s - and nothing between (the owner: some meters do update every second).
 SAME_UPDATE_S = 0.5
 SUSTAIN_SAMPLES = 2            # a level change must hold this many samples...
+# A reading that only ever takes a few exact values (Home's Cistilna naprava: a template, 115 W while its
+# plug is on, else 0) is written whole the moment it changes - never caught halfway - so it needs no
+# confirmation: its latency is the floor (PhaseState.discrete, INS-39 2026-12-04; read as a meter polled every
+# ~38 s it waited 116 s and held the grid that far behind). Counts, not watts: more distinct values than this
+# and it is a measured reading; and only once this many readings have been seen, so a plug at 0 W
+# after a restart is not taken for one.
+DISCRETE_LEVELS_MAX = 4
+DISCRETE_MIN_READINGS = 50
+# ...and written only when it changes: a polled meter repeats its value every interval, a template never - but
+# a Home Assistant restart writes the unchanged state once, so a share, not none
+DISCRETE_REPEAT_SHARE = 0.05
 SUSTAIN_SECONDS = 5.0          # ...and this long, until the reading's own interval is known
 # ...and at least this many of the reading's OWN measured sample intervals,
 # which is what the guard needed all along: SUSTAIN_SECONDS is below both
@@ -412,6 +423,20 @@ MIX_JOIN_WIDTHS = 2.0
 MIX_TEST_MIN = 12              # ...and how many before it is tested
 MIX_SPLIT_FAR = 4.0            # piles closer than this many step errors split only on overlaps (mix_daily)
 GROUP_SPAN = 3.0
+# How far a step's reactive angle is trusted (the owner, 2026-11-16/17): its reactive change is the load's only
+# where the grid meter carried the step - an inverter that moved across it (a battery covering the house, Dom's
+# Deye) took part of it and its own reactive with it. So every step keeps its angle, trusted
+# 1 - ANGLE_GRADED x |the inverters' move| / the step's size, floored at 0: its angle distance to a group is
+# scaled by that trust and the group's angle learned weighted by it. Benched 2026-11-16/17 (devices hidden,
+# capture / impurity): Home 39.9 % / 8.7 % (90.9 of 227.9 kWh) against 40.4 / 8.6 (92.1) with no fix and
+# 37.1 / 12.5 (84.6) dropping the angle outright wherever the inverters moved; Kozolec 84.7 / 3.3 and the
+# third 91.0 / 3.6 as before; Dom's eloBLOCK / 65 W pairs 20 / 16 -> 13 / 14 (7 / 11 dropping it). Swept
+# g = 0.5, 1, 2, 4: Home 39.0 / 8.7, 39.9 / 8.7, 39.8 / 9.6, 39.4 / 10.4. Tried and dropped the same days:
+# the angle dropped outright, or only past a share of the step (0.1-0.5); the angle as a soft score with the
+# size (z^2 + za^2 <= 2.5-3.5^2); a group's angle width fitted from its own steps (Home -2.5 points); the daily
+# joins re-keying the devices filed under joined groups (Kozolec 84.7 / 3.3 -> 83.3 / 4.7); a 2-5x size
+# ceiling on a group (Kozolec 84.7 -> 70.6-79.2).
+ANGLE_GRADED = 1.0
 # A load running on its own is followed as it SAGS, and its stop may close it
 # at the size it has sagged to as well as the size it started at. A fridge's
 # compressor draws ~58 W at the start and ~44 W by the end of a 28-minute run;
@@ -509,6 +534,15 @@ EDGE_TAU_S = 10 * 86400.0
 # does for inputs, is the upgrade if coincidences prove costly.
 EVENT_WINDOW_INTERVALS = 3.0
 EVENT_BALANCE = 0.2
+# ...and, once the meter has shown its own multi-phase loads, the legs must be as balanced as theirs are (INS-41,
+# the owner, 2026-12-10): the smallest-to-largest leg ratio of every start filed into an established multi-phase
+# group (count >= MIX_TEST_MIN) is kept (LEG_RATIOS_KEPT of them, saved), and a new start's legs must reach their
+# median less LEG_BALANCE_MADS spreads (MAD). Hiša's 3EM, two thermostat elements cycling every few minutes on B
+# and C: a 1,207 W rise on C and a 2,142 W one on B three seconds apart (0.56) were one B+C start, and the B
+# element's own fall could never end its leg; its kiln's A+C starts read a median of 0.96-0.97 (2026-12-03..10).
+# Below MIX_TEST_MIN ratios kept, EVENT_BALANCE alone.
+LEG_RATIOS_KEPT = 200
+LEG_BALANCE_MADS = 3.0
 # A second clustering dimension - the step's reactive angle, atan2(dQ, dP)
 # in degrees: a pump (~35 deg) and a heater (0 deg) of one size are two kinds
 # of edge (the mixture's groups are bell curves in angle too, never narrower
@@ -821,15 +855,6 @@ MATCH_DURATION_FACTOR = 3.0
 # The daily rewrite's length split (Pair.learn_split): runs on each side of
 # the largest gap in a pair's run memory, at least. A count (RUN_MEMORY is 12).
 SPLIT_MIN_RUNS = 4
-# Signatures of one phase set whose start clusters sit within this many of the clusters' own spread (watts_mad)
-# of each other, and whose pairs are alike, are one signature: a load whose start size drifts - the kiln's
-# 5.76 -> 6.05 kW over a firing - is cut into neighbouring clusters, each with pairs of its own
-# (_join_neighbours). A count of measured spreads, not watts.
-SIGNATURE_REACH_MADS = 3.0
-# ...and only for a start at least this many noises (of its phases together) tall: below that the clusters'
-# spread is the noise's, the spread reaches every look-alike, and the join would make blobs out of loads
-# nobody could tell apart (Home, 2026-10-26: 14 signatures of 17-22 W steps made one). Also a count.
-SIGNATURE_REACH_NOISES = 50.0
 # Pairs that closed on the same stop (fall) group, on the same phases, are one pair when their power factors,
 # lengths and sizes are alike - loosely, since a load's rises differ (the hidrofor's three) and only the fall is
 # steady - and their runs never overlapped (_join_shared_stops; the owner, 2026-11-02). A pair counts for a stop
@@ -847,6 +872,17 @@ JOIN_PF_LOOSE = 2.0
 JOIN_LEN_FACTOR = 4.0
 JOIN_POWER_FACTOR = 1.25
 JOIN_OVERLAP_MAX = 1
+# Pairs that opened on the same start (rise) group join the same way (_join_shared_starts, INS-36), and only when
+# their rises lie within this many of the larger of their stop groups' ranges of each other: a rise group is wide
+# on purpose and may hold two loads' starts, a fall group is the narrow one (the owner, 2026-12-02: about twice).
+# A count of a measured spread, not watts.
+JOIN_RISE_RANGES = 2.0
+# Every join (device, shared stops, shared starts - all go through _join) compares the two signatures as wholes
+# (_centroid: their pairs' figures weighted by runs) and keeps them apart when any pair of one ran at once with any
+# pair of the other more than JOIN_OVERLAP_MAX times; a waiting name goes back only onto a signature alike to the
+# entry as a whole (the owner, 2026-12-10; Hladilnik Hiša spreading): the pairwise test alone drifted 50 -> 62 ->
+# 78 -> ... W one 1.25 step at a time, and the device join had none. The oldest pair standing for the signature
+# (250b440, 2026-12-09) benched even and was dropped for this.
 # The daily repair's hints that a signature is two loads (_hint_split; spec
 # docs/specs/2026-10-26-pair-signatures.md section 11): its runs' lengths
 # fall in two modes at least MATCH_DURATION_FACTOR apart AND the rarer mode
@@ -1032,9 +1068,8 @@ INPUT_RARE_SHARE = 0.25
 # pulse of Home's Inkubator a run "in Rinse" and 262 of them a pair of
 # their own (2026-10-28).
 INPUT_DOWN = "unavailable"
-# A pair born in a setting's value with this many runs or fewer, never judged, is a fragment: see
-# Detector.retake_fragments.
-FRAGMENT_MAX_RUNS = 2
+# A pair of fewer than YOUNG_COUNT runs is a fragment (retake_fragments, fold_named_fragments); FRAGMENT_MAX_RUNS 2,
+# the same boundary under another name, was folded into YOUNG_COUNT 2026-12-03.
 NAMED_FRAGMENT_AGE_S = 86400.0    # a named fragment goes back into its signature once unseen this long (fold_named_fragments)
 # An input's CONTINUOUS state at a step - not only a change near it - is part of
 # the step's group, judged one input at a time against the state's share of the
@@ -1090,6 +1125,9 @@ MATCH_PF_TOL = 0.15
 # runs are filed: a house run waits for its meters at most MATCH_PATIENCE_S,
 # the grid is read at most METER_WAIT_CAP_S behind them.
 REPAIR_DAY_S = 86400.0
+# INS-22: how many repaired days of run windows each signature keeps (Detector.day_windows) - the auto-naming
+# hysteresis's days (autoname.DAYS_TO_NAME), over which a fragment must never have run with the fridge it joins
+DAY_WINDOWS_DAYS = 3
 REPAIR_FLOOR_SHARE = 0.1
 # ...and booked again the other way: a regular cycler (a fridge, a freezer) whose runs the day's log shows a
 # hole in - more than RECOVER_GAP_FACTOR of its own periods between two starts - is looked for in the day's
@@ -1136,15 +1174,21 @@ MAX_PAIRS = 200
 # are excluded by evidence, not by age: they never reach 0.5.
 ESTABLISHED_EVIDENCE = 0.5
 ESTABLISHED_HORIZON_S = 400 * 86400.0
+# A pair whose runs used this much energy (Pair.energy_wh, the hours it keeps) is kept like an established one,
+# whatever its evidence (2026-12-03, the owner). Policy: worth keeping until it can be named. Before it, a load
+# that runs once a day or every few days (an EV charge, a dryer) founded a one-run pair that was evicted once its
+# grace ran out - the fair-game tier ranks by evidence, count and recency, so a 10 kWh charge and a 20 Wh blip
+# ranked alike. Benched BY=signature on the GONE=unowned card, kWh right / wrong, none -> 250 Wh: Home hidden
+# devices 23.2 / 6.1 -> 54.3 / 7.9, circuits 28.4 / 5.0 -> 59.4 / 7.3, fed 71.6 / 6.9 -> 119.6 / 9.7; third hidden
+# partition 144.1 / 7.2 -> 472.1 / 19.0; Kozolec identical. Swept 100 / 250 / 500 / 1000 Wh: 100 adds +9.8 kWh
+# wrong on Home circuits devices for +6.7 right. Library and CPU about as before (Home hidden end 517 -> 692 pairs).
+KEEP_ENERGY_WH = 250.0
 YOUNG_COUNT = 3
-# At most this many young pairs keep PRUNE_GRACE_S's protection, the most recently seen; the rest are fair game
-# like any other (2026-11-09, the owner). Live Home kept ~900 young pairs under the 6 h grace (one-off midday runs,
-# ~1.9 founded a minute) and every filing walks them. Policy, benched on Home/Kozolec/third 10 days: caps 200 / 100
-# / 50 / 20 / 10 all raise Home's right kWh and cut its wrong kWh (100: hidden partition +3.25 / -3.48 kWh, fed
-# partition +1.99 / -1.46), Kozolec and the third site unchanged (<= 0.6 kWh); the kiln check identical at 100 and
-# 20 (244 full-size, top pair x134). 100 keeps a new pair ~36 minutes at Home's founding rate, enough for a load
-# that repeats within the hour; one that runs once a day is not benchable here (no metered one).
-YOUNG_CAP = 100
+NAME_RECLAIM_MIN_RUNS = 3   # a carried name returns only to a pair of this many runs (one stray run is no load; INS-36 5a)
+# Every young pair keeps PRUNE_GRACE_S's protection. A cap on how many (YOUNG_CAP 100, the most recently seen,
+# 2026-11-09) was removed 2026-12-03: benched on the card that scores evicted pairs as no one's it cost Home
+# circuits 4.3 kWh right and 6.6 kWh wrong (devices), while keeping a new pair only ~36 minutes at Home's founding
+# rate; without it the midday library peaks ~2x (Home hidden 463 -> 884 pairs, back to ~517 by the end) for ~2 % CPU.
 # A NAMED pair is never evicted, so when its load CHANGES - a kiln put on
 # a different programme, an element replaced - the name stays attached to a
 # fingerprint nothing matches any more while the successor sits unnamed. The
@@ -1211,9 +1255,10 @@ MAX_RECENT_SESSIONS = 200
 # A named load's power is live (2026-10-13): the watts of its open runs
 # from the moment their start is declared - an open run being a name's where
 # LIVE_NAME_SHARE of its start cluster's filed runs went to that name, over
-# at least LIVE_NAME_MIN_RUNS - plus, spread over the stretch of data, the
-# energy of its runs that started and closed between two readings of it,
-# which were never seen open (the kiln's 44 s pulses). A start whose stop
+# at least LIVE_NAME_MIN_RUNS - plus the energy of its runs that started and
+# closed between two readings of it, which were never seen open (the kiln's
+# 44 s pulses); since 2026-11-12 both as energy since the last write
+# (LivePower). A start whose stop
 # never comes stops counting once it has been open LIVE_STALE_FACTOR times
 # the longest run its name is known for: a step up with no partner sat high
 # for a day when power was first read off open steps (2026-09-18). Energy
@@ -1235,6 +1280,16 @@ LIVE_STALE_QUANTILE = 0.95
 # its pair group"). The ceiling of a pair is the higher of its mean
 # and the top of its level range.
 LIVE_CAP_FACTOR = 1.25
+# Streamed live power (spec 2026-11-11, step 3; LivePower): a named load's power
+# written at most every LIVE_WRITE_MIN_S and at least every LIVE_WRITE_MAX_S,
+# and between them when it moved by more than the load's own noise. Policy:
+# how often a person's graph gets a point (the owner, 2026-11-11, decision 1).
+LIVE_WRITE_MIN_S = 5.0
+LIVE_WRITE_MAX_S = 60.0
+# Successor links (Detector._link_successors) are worked out again when a filing or a name moved the library, at
+# most this often on the readings' clock (streaming spec step 4: once a pass before). Budget: the links only
+# point the naming page at a candidate, and a load goes quiet over hours.
+SUCCESSOR_LINK_S = 60.0
 # How many of its OWN run windows each pair remembers, so "these two are
 # never on at once" can be asked about a load that runs every few days. It
 # was asked of the rolling session list, which a busy house burns through in
@@ -1615,6 +1670,14 @@ def _kept_steps(rows: list) -> list:
     return out
 
 
+def _set_quantum(det: "Detector", phases, quantum: Optional[Dict[str, float]]) -> None:
+    """What one quantum of a meter's amps is worth, per phase, on the given phases - as Detector.begin set it from
+    a pass's q_quantum (Fleet.process, which hands the readings to Fleet.feed instead)."""
+    for ph in phases:
+        if ph in det.phases and quantum and quantum.get(ph):
+            det.phases[ph].q_quantum = quantum[ph]
+
+
 def _kept_merge(old: Optional[list], rows, keep: float, cast) -> list:
     """``old`` rows (time, value) with ``rows`` added - a time already held
     takes the new value - kept from ``keep`` on, with the one still in force
@@ -1944,7 +2007,7 @@ def running_markdown(rows: List[dict], link: str, offered=frozenset(), cap: int 
 def _reclaim_mark(pair: "Pair") -> tuple:
     """Everything of ``pair`` that ``_described(o).alike(pair, noise)`` reads, for a pair not born in a value."""
     return (pair.phases, pair.name, pair.split_s, pair.split_side, pair.duration_s, tuple(sorted(pair.power.items())),
-            pair.power_mad, pair.count, pair.pf, pair.pf_mad)
+            pair.power_mad, pair.count, pair.pf, pair.pf_mad, tuple(sorted(pair.locations.items())))
 
 
 def _described(orphan: dict) -> "Pair":
@@ -2258,6 +2321,7 @@ class PhaseState:
     # dragged the idle floor to -569 W for the rest of the day, so every
     # step after it was measured from nonsense (2026-09-18).
     floor_zero: bool = False
+    exported: bool = False                # a shared meter's phase seen below -EXPORT_FLOOR_W - see Fleet._shared_reading
     ended_upto: Optional[float] = None    # how far a meter's falls were asked about - see _meter_ended
     # this phase's own floor, so a site can ask for more or less sensitivity
     # than the default without touching the measured part
@@ -2300,6 +2364,9 @@ class PhaseState:
     floor_days: List[list] = field(default_factory=list, repr=False, compare=False)
     # base_load_at's smoothed day profile, kept while floor_days is the same list and unchanged (_floor_rev)
     _floor_rev: int = field(default=0, repr=False, compare=False, metadata=DERIVED)
+    # a reading of 0 is a draw (a sub-meter: a plug reads 0 W with its device off), set by
+    # Detector.step from Detector.zero_is_off - see _note_minimum
+    zero_is_off: bool = field(default=False, repr=False, compare=False, metadata=DERIVED)
     _floor_prof: Optional[tuple] = field(default=None, repr=False, compare=False, metadata=DERIVED)
     _resolved: List["Run"] = field(default_factory=list, repr=False, compare=False, metadata=DERIVED)
     # the open edge another leg vouched is stopping, for _pair to close
@@ -2341,6 +2408,10 @@ class PhaseState:
     # every gap between this phase's readings (SAME_UPDATE_S to 120 s), the last CADENCE_GAPS: what tells a meter
     # that reports on change from a polled one - see SUSTAIN_CADENCES_CHANGE
     all_gaps: List[float] = field(default_factory=list)
+    # the exact values read so far (DISCRETE_LEVELS_MAX), None once there were more; and how many readings
+    levels: Optional[List[float]] = field(default_factory=list)
+    levels_n: int = 0
+    levels_rep: int = 0
     change_driven: bool = field(default=False, repr=False, compare=False, metadata=DERIVED)
     # the settings page's answer for this meter (Fleet.cadence_forced): None leaves it to _classify
     forced: Optional[bool] = field(default=None, repr=False, compare=False, metadata=DERIVED)
@@ -2375,9 +2446,13 @@ class PhaseState:
 
     def _note_minimum(self, ts: float, w: float) -> None:
         """The reading's minimum in this hour of this day (floor_days), the
-        last BASE_LOAD_DAYS days kept; a reading of 0 or less is an outage or
-        a dropped meter, not a draw, and is left out."""
-        if w <= 0.0:
+        last BASE_LOAD_DAYS days kept. A reading under 0 is never a draw; one of
+        exactly 0 is an outage or a dropped meter on the grid meter, left out,
+        but on a sub-meter it is its device switched off (zero_is_off): left
+        out there, a plug's minimum was its device RUNNING - the Bee Room
+        Heater's base load read ~980 W, and subtracted from the site's it drove
+        Kozolec's to 0 (INS-37, 2026-11-30)."""
+        if w < 0.0 or (w == 0.0 and not self.zero_is_off):
             return
         day, hour = int(ts // 86400), int((ts % 86400) // 3600)
         if not self.floor_days or self.floor_days[-1][0] != day:
@@ -2425,7 +2500,10 @@ class PhaseState:
                                                     if prof[(h + k * s) % 24] is not None)
                   for h, v in enumerate(prof)]
         half = BASE_LOAD_SMOOTH_H // 2
-        return [sum(filled[(h + k) % 24] for k in range(-half, half + 1)) / (2 * half + 1) for h in range(24)]
+        # never above the hour's own minimum (the owner, 2026-12-04): the mean lifted a low hour by its high
+        # neighbours - Hisa read 309 W against a 159 W draw, the floor heating ~380 W the hours either side
+        return [min(filled[h], sum(filled[(h + k) % 24] for k in range(-half, half + 1)) / (2 * half + 1))
+                for h in range(24)]
 
     def process(self, ts: float, w: float, q: Optional[float] = None,
                 pv: Optional[float] = None, held: bool = False) -> List[Run]:
@@ -2506,6 +2584,17 @@ class PhaseState:
         silence - see SUSTAIN_CADENCES and stand_in - which teaches nothing about it."""
         if self.last_ts is not None and ts <= self.last_ts:
             return []
+        if self.floor_zero and not self.zero_is_off and w == 0.0 and not held:
+            # INS-40: a house reading of exactly 0 is the meter coming back from a
+            # dropout (Home's M1 reads -0.0 on all three phases after a ~70 s
+            # silence, twice a day; the third site's alike), not every load
+            # stopping - as _note_minimum already reads it: no reading at all,
+            # the value before it held. Held, not dropped: a dropped reading left last_ts
+            # behind, and where a pass ended then changed what came next (the replay's
+            # slicing invariance broke, 10,475 Home sessions, 2026-12-02)
+            if self.last_w is None:
+                return []
+            w = self.last_w
         if (not held and self.level is not None and len(self.pending) >= SUSTAIN_SAMPLES
                 and ts - self.pending[0][0] >= self.latency() + SAME_UPDATE_S - 1e-6
                 and len(self._held()) > SUSTAIN_SAMPLES
@@ -2530,6 +2619,13 @@ class PhaseState:
             else:
                 return before + self.process(ts, w, q, pv)
         if not held:
+            if self.levels is not None:
+                self.levels_n += 1
+                self.levels_rep += self.raw_last is not None and self.raw_last[1] == w
+                if w not in self.levels:
+                    self.levels.append(w)
+                    if len(self.levels) > DISCRETE_LEVELS_MAX:
+                        self.levels = None
             self.raw_last = (ts, w)
         if held:
             pass                          # not a reading: no cadence, no quantum
@@ -2561,6 +2657,13 @@ class PhaseState:
             moved = prev_w is not None and abs(w - prev_w) >= self.noise_at(prev_w)
             same = self.last_ts is not None and ts - self.last_ts <= SAME_UPDATE_S
             self._moved = moved or (same and self._moved)
+            if self.last_ts is not None and prev_w is not None:
+                # the value held through a silence is the reading in every hour it
+                # covered: a plug at 0 W sends nothing until it changes, and its hours
+                # took the nearest hour read - one with its device running (INS-37)
+                hour = (int(self.last_ts // 3600) + 1) * 3600.0
+                for k in range(min(int((ts - hour) // 3600) + 1, 24 * BASE_LOAD_DAYS) if ts > hour else 0):
+                    self._note_minimum(hour + k * 3600.0, prev_w)
             self._note_minimum(ts, w)
             base = self.base_load_at(ts)
             if self.last_ts is not None and base is not None and ts > self.last_ts:
@@ -2736,6 +2839,11 @@ class PhaseState:
         was_q = _median(self.q_recent) if self.q_recent else self.q_level
         step_q = None if (new_q is None or was_q is None) else new_q - was_q
         pv_step = None if (new_pv is None or self.pv_level is None) else new_pv - self.pv_level
+        if pv_step is not None and abs(pv_step) >= self.noise and self.lib is not None:
+            moved = self.lib._pv_at
+            moved[(self.name, since)] = abs(pv_step)
+            if len(moved) > 4096:
+                del moved[next(iter(moved))]
         self.level = new_level
         if new_q is not None:
             self.q_level = new_q
@@ -2882,6 +2990,12 @@ class PhaseState:
         short = ordered[int(MOVING_PERCENTILE * (n - 1))]
         self.change_driven = n - bisect.bisect_right(ordered, CHANGE_DRIVEN_TAIL * short) > CHANGE_DRIVEN_SHARE * n
 
+    @property
+    def discrete(self) -> bool:
+        """Does this reading only ever take a few exact values - see DISCRETE_LEVELS_MAX."""
+        return (self.levels is not None and len(self.levels) >= 2 and self.levels_n >= DISCRETE_MIN_READINGS
+                and self.levels_rep <= DISCRETE_REPEAT_SHARE * self.levels_n)
+
     def latency(self) -> float:
         """How long after a moment this reading's data about it is complete -
         how long a new level must go uncontradicted to be confirmed, a
@@ -2900,7 +3014,7 @@ class PhaseState:
         on another meter - the horizon, a house session's wait, the meters'
         tolerances - waits for the lag (Fleet._declare_lag). SUSTAIN_SECONDS
         until a repeat interval is measured."""
-        if not self.interval:
+        if not self.interval or self.discrete:
             return max(SUSTAIN_SECONDS, self.lag)
         return max((SUSTAIN_CADENCES_CHANGE if self.on_change else SUSTAIN_CADENCES) * self.interval, self.lag)
 
@@ -3727,7 +3841,18 @@ class PhaseState:
         if g is None or len(g.phase) < 2:
             return True
         f = lib.cluster(self.stop_cluster) if self.stop_cluster is not None else None
-        return set(g.phase) <= set(f.phase if f is not None else self.name)
+        if set(g.phase) <= set(f.phase if f is not None else self.name):
+            return True
+        # ...by evidence (INS-41, the owner, 2026-12-10): refused only where the run's rise group has a learned
+        # partner fall group on all its phases - the load is known to stop on them at once (the kiln, the
+        # chargers once learned). Otherwise the fall ends its own phase's leg and the others wait for theirs:
+        # Hiša's B element, merged with a C element into one B+C start, stayed open 12 h, its own -2,043 W fall
+        # refused (2026-12-04 12:51)
+        for pid in lib.partners_of(g.id):
+            p = lib.cluster(pid)
+            if p is not None and set(g.phase) <= set(p.phase):
+                return False
+        return True
 
     def _score(self, o: _Open, watts: float, at: float, new_level: Optional[float] = None) -> Optional[float]:
         return self._score_held(o, watts, at, new_level)[0]
@@ -3764,7 +3889,13 @@ class PhaseState:
             band = math.hypot(band, expect * ratio[1])
         alike = fall_similarity(expect, watts, band)
         pick, rest_of = None, o.watts - o.down
-        held = [d for d in self.held_drops if d[0] > o.since]
+        # INS-40: a drop held since the run started is ITS level change only where
+        # the drop's group came above chance while the run's group ran (partner
+        # evidence) - else every unmatched fall on the phase in a long run's
+        # lifetime is a step down it can take, and two of them let any small fall
+        # end it (Susilna's 287 W base, 10-08 23:08: drops of 138 + 129 W, an 11 W fall)
+        held = [d for d in self.held_drops if d[0] > o.since and lib is not None and o.cluster is not None
+                and d[2] is not None and lib.partner_evidence(o.cluster, d[2]) > 0]
         for combo in [[d] for d in held] + [[a, b] for k, a in enumerate(held) for b in held[k + 1:]]:
             left_w = o.watts - o.down - sum(d[1] for d in combo)
             if left_w <= 0:
@@ -3915,7 +4046,8 @@ class PhaseState:
                 "idle_diffs": list(self.idle_diffs), "rel_diffs": list(self.rel_diffs), "pending": [list(x) for x in self.pending],
                 "open_edges": [o.as_list() for o in self.open_edges], "last_ts": self.last_ts,
                 "raw_last": list(self.raw_last) if self.raw_last else None, "lag": self.lag, "lead": self.lead,
-                "floor_zero": self.floor_zero, "moving_gaps": [_trim(x, 2) for x in self.moving_gaps], "all_gaps": [_trim(x, 2) for x in self.all_gaps],
+                "floor_zero": self.floor_zero, "exported": self.exported, "moving_gaps": [_trim(x, 2) for x in self.moving_gaps], "all_gaps": [_trim(x, 2) for x in self.all_gaps],
+                "levels": self.levels, "levels_n": self.levels_n, "levels_rep": self.levels_rep,
                 # what a pass was in the middle of deciding - see test_a_restart_is_only_a_pause
                 "moved": self._moved, "ended_upto": self.ended_upto, "last_step_ts": self.last_step_ts,
                 "steady_ts": self.steady_ts, "steady_before": self.steady_before, "pv_last": self.pv_last,
@@ -3942,7 +4074,9 @@ class PhaseState:
                    open_edges=[_Open.of(x) for x in d.get("open_edges") or []], last_ts=d.get("last_ts"),
                    raw_last=tuple(d["raw_last"]) if d.get("raw_last") else None, lag=float(d.get("lag") or 0.0),
                    lead=float(d.get("lead") or 0.0),
-                   floor_zero=bool(d.get("floor_zero", False)), moving_gaps=list(d.get("moving_gaps") or []), all_gaps=list(d.get("all_gaps") or []),
+                   floor_zero=bool(d.get("floor_zero", False)), exported=bool(d.get("exported", False)), moving_gaps=list(d.get("moving_gaps") or []), all_gaps=list(d.get("all_gaps") or []),
+                   levels=None if "levels" in d and d["levels"] is None else list(d.get("levels") or []),
+                   levels_n=int(d.get("levels_n") or 0), levels_rep=int(d.get("levels_rep") or 0),
                    _moved=bool(d.get("moved", False)), ended_upto=d.get("ended_upto"),
                    last_step_ts=d.get("last_step_ts"), steady_ts=d.get("steady_ts"),
                    steady_before=d.get("steady_before"), pv_last=d.get("pv_last"), _stood=d.get("stood"),
@@ -4025,6 +4159,9 @@ class Pair:
     day_wh: List[float] = field(default_factory=lambda: [0.0] * 7)
     level_count: float = 1.0
     name: Optional[str] = None
+    # the carried name a reset gave back to this pair's signature (_reclaim): what it carries on at the next reset,
+    # never its own figures - one wrong reclaim became an entry per pair, 99 for Hladilnik Hisa (2026-12-04)
+    name_from: Optional[dict] = None
     # an unnamed pair that may be what this named one BECAME
     successor_id: Optional[int] = None
     # Energy inherited from a fingerprint whose name moved here. Kept apart
@@ -4627,7 +4764,7 @@ class Pair:
                 "interval_s": _trim(self.interval_s, 1),
                 "hour_wh": [_trim(x, 1) for x in self.hour_wh],
                 "day_wh": [_trim(x, 1) for x in self.day_wh],
-                "level_count": _trim(self.level_count, 3), "name": self.name,
+                "level_count": _trim(self.level_count, 3), "name": self.name, "name_from": self.name_from,
                 "last_start": self.last_start, "locations": self.locations,
                 "power_mad": _trim(self.power_mad, 1), "pf_mad": _trim(self.pf_mad, 4),
                 "runs": [[_trim(x, 1), _trim(y, 1)] for x, y in self.runs[-RUN_MEMORY:]],
@@ -4651,7 +4788,7 @@ class Pair:
                    count=d["count"], first_seen=d["first_seen"], last_seen=d["last_seen"], interval_s=d.get("interval_s"),
                    hour_wh=list(d.get("hour_wh") or [0.0] * 24),
                    day_wh=list(d.get("day_wh") or [0.0] * 7),
-                   level_count=d.get("level_count", 1.0), name=d.get("name"),
+                   level_count=d.get("level_count", 1.0), name=d.get("name"), name_from=d.get("name_from"),
                    last_start=d.get("last_start"), locations=dict(d.get("locations") or {}),
                    power_mad=d.get("power_mad", 0.0), pf_mad=d.get("pf_mad", 0.0),
                    runs=[tuple(x) for x in (d.get("runs") or [])], inrush_w=d.get("inrush_w", 0.0),
@@ -4875,12 +5012,12 @@ class StepGroup:
 
     def absorb(self, ts: float, watts: float, pf: Optional[float], surge: float,
                kinds: Dict[str, str], lags: Dict[str, Tuple[str, float]], values: Dict[str, float],
-               angle: Optional[float] = None) -> None:
+               angle: Optional[float] = None, trust: float = 1.0) -> None:
         n = min(self.count, ABSORB_WINDOW)
         if angle is not None:
             m = min(self.angle_n, ABSORB_WINDOW)
-            self.angle = angle if self.angle is None else (self.angle * m + angle) / (m + 1)
-            self.angle_n += 1.0
+            self.angle = angle if self.angle is None else (self.angle * m + angle * trust) / (m + trust)
+            self.angle_n += trust
         self.watts_mad = (self.watts_mad * n + abs(watts - self.watts)) / (n + 1) if self.count else 0.0
         self.watts = (self.watts * n + watts) / (n + 1) if self.count else watts
         if pf is not None:
@@ -5301,6 +5438,8 @@ def edge_story(edges: Sequence[StepGroup], pair: "Pair") -> Dict[str, dict]:
 @dataclass
 class Detector:
     phases: Dict[str, PhaseState] = field(default_factory=lambda: {p: PhaseState() for p in PHASES})
+    # a sub-meter's detector: a reading of 0 is its device off, a draw (PhaseState.zero_is_off; Fleet._run sets it)
+    zero_is_off: bool = field(default=False, repr=False, compare=False, metadata=DERIVED)
     held: List[Run] = field(default_factory=list)          # closed, waiting for a partner phase
     pairs: List[Pair] = field(default_factory=list)
     recent: List[dict] = field(default_factory=list)           # last sessions with their pair id
@@ -5347,6 +5486,9 @@ class Detector:
     _pending: List[dict] = field(default_factory=list, repr=False, compare=False)
     # runs ended by a stop found inside a rise when its event formed - see _split_rise
     _split_closed: List[tuple] = field(default_factory=list, repr=False, compare=False, metadata=DERIVED)
+    # what finish last linked at (streaming spec step 4): _link_successors once the library moved and a minute
+    # has passed (finish)
+    _linked: Optional[tuple] = field(default=None, repr=False, compare=False, metadata=DERIVED)
     # the pass's work on the readings' clock - see _advance: what it released,
     # whether it files, the reading or deadline being handled, and when the
     # first waiting group is due (None: work it out again)
@@ -5372,6 +5514,8 @@ class Detector:
     run_time: Dict[int, float] = field(default_factory=dict)
     fall_n: Dict[int, float] = field(default_factory=dict)
     order_span: float = 0.0
+    # the leg ratios of starts filed into established multi-phase groups (_form_event, LEG_BALANCE_MADS)
+    leg_ratios: List[float] = field(default_factory=list)
     order_clock: Optional[float] = None
     order_faded: Optional[float] = None
     # what the fleet read of the inputs for this pass: (changes, their times,
@@ -5459,6 +5603,11 @@ class Detector:
     # where a meter's own fall was all of it: the stop pairs at the owner's size,
     # as the run was booked at the owner's rise (_declare) - read once
     placed_fall: Optional[tuple] = field(default=None, repr=False, compare=False, metadata=DERIVED)
+    # the inverters' move across each recent step, by (phase, since): ANGLE_GRADED's trust. Stored for the
+    # steps still waiting for their event (INS-40): a restart between a step's declaration and its event lost
+    # it, the step was classified trusting its angle whole, and filed in another group (Home hidden, RESTART=1:
+    # a 26 W rise 6 s before a restart, 10-05 12:52, then 19,428 sessions; 2026-12-03)
+    _pv_at: Dict[tuple, float] = field(default_factory=dict, repr=False, compare=False)
     _segs: Dict[str, list] = field(default_factory=dict, repr=False, compare=False)
     # each group's size density between steps: [the histogram, its keys' order, first bin, density] - see _valleys
     _dens: Dict[str, list] = field(default_factory=dict, repr=False, compare=False)
@@ -5468,6 +5617,9 @@ class Detector:
     # first read (_day_from, None: kept by no one); stored, as the fleet's _repaired_to is
     _day_from: Optional[float] = field(default=None, repr=False, compare=False, metadata=DERIVED)
     _day_log: List[Run] = field(default_factory=list, repr=False, compare=False)
+    # INS-22: signature id -> the run windows of the last DAY_WINDOWS_DAYS repaired days (Fleet._repair), for the
+    # fragment join's "never ran at once" (autoname.join_target); stored, an old library loads with none
+    day_windows: Dict[int, List[Tuple[float, float]]] = field(default_factory=dict, repr=False, compare=False)
     # per phase (times, watts) of the readings the daily repair still needs, as two
     # array('d') columns: a tuple a reading was six times the memory (Home's grid
     # ~370,000 readings in two days, 26 MiB as tuples; 2026-10-30)
@@ -5528,14 +5680,26 @@ class Detector:
             if q_quantum and q_quantum.get(ph):
                 st.q_quantum = q_quantum[ph]
             stream.extend((ts, ph, w) for ts, w in rows)
+        # one index of the pass's readings for every phase's question, not one per phase (2026-11-12: built
+        # three times a step at Home, 0.32 s per 2 min); the same rows, so the same answers
+        index = {}
+        for oph, ost in self.phases.items():
+            # with its last reading before the pass: at a pass's start the
+            # other leg's reading as of now was in the last one's rows
+            rows = list(samples.get(oph) or [])
+            if ost.raw_last and (not rows or ost.raw_last[0] < rows[0][0]):
+                rows.insert(0, ost.raw_last)
+            if rows:
+                index[oph] = ([t for t, _ in rows], rows)
         for ph, st in self.phases.items():
-            st.corroborate = self._corroborate(ph, samples)
-        stream.sort(key=lambda r: (r[0], r[1]))
+            st.corroborate = self._corroborate(ph, index)
+        stream.sort(key=operator.itemgetter(0, 1))
         return stream
 
     def step(self, ts: float, ph: str, w: float) -> None:
         """One reading, once everything due before it is done (_advance)."""
         self._clock = ts if self._clock is None else max(self._clock, ts)
+        self.phases[ph].zero_is_off = self.zero_is_off
         qm, pvm = self._q.get(ph) or {}, self._pv.get(ph) or {}
         if self._day_from is not None:
             day = self._day_rows.get(ph)
@@ -5551,17 +5715,25 @@ class Detector:
         SWITCH_MEMORY_S before the oldest run still to be filed - ``oldest``,
         as the fleet knows it, or this detector's own - not before the pass's
         first reading, which dropped a long run's start edge in short passes."""
+        # Called every step since the minute pass went (streaming spec 2026-11-11, step 4), so each part runs when
+        # its input changed: the edges trimmed to a cut floored to the hour, the list rebuilt only once its oldest
+        # edge is behind it - about once an hour, and the same with or without a restart (an edge before the cut is
+        # never asked for again - every run still to be filed starts after it - so trimming later changes no
+        # answer, only how many are kept); the successors linked when a filing or a name moved the library, at most
+        # once a minute: it walks the whole library for every named load, and it only points the naming page
         if oldest is None:
             oldest = min([self._clock or latest] + [o.since for st in self.phases.values() for o in st.open_edges]
                          + [st.pending[0][0] for st in self.phases.values() if st.pending]
                          + [s.start for s in self.held])
-        cut = oldest - SWITCH_MEMORY_S
-        for ph in self.edge_at:
-            self.edge_at[ph] = [e for e in self.edge_at[ph] if e[0] >= cut]
-        # once per pass, not once per session: it walks the whole
-        # library for every named load, and it only points the naming page
+        cut = (oldest - SWITCH_MEMORY_S) // 3600.0 * 3600.0
+        for ph, rows in self.edge_at.items():
+            if rows and rows[0][0] < cut:
+                self.edge_at[ph] = [e for e in rows if e[0] >= cut]
         if latest:
-            self._link_successors(latest)
+            key = (self.filed_n, len(self.pairs), sum(1 for x in self.pairs if x.name))
+            if self._linked is None or (key != self._linked[0] and latest - self._linked[1] >= SUCCESSOR_LINK_S):
+                self._linked = (key, latest)
+                self._link_successors(latest)
         out, self._released = self._released, []
         return out
 
@@ -5651,7 +5823,7 @@ class Detector:
             self._merge_devices()
         self._released.append(s)
 
-    def _corroborate(self, ph: str, samples):
+    def _corroborate(self, ph: str, index):
         """Build the question one phase may ask of the others for this pass:
         is a leg of the same load stopping on another phase right now?
 
@@ -5662,16 +5834,9 @@ class Detector:
         instant shows the same drop. A real multi-phase device switches its
         legs together, every time - the owner's point about co-occurrence - so one
         leg seeing its gap is evidence the other's short gap was real too.
-        A single-phase load never has a partner and is never affected."""
-        index = {}
-        for oph, ost in self.phases.items():
-            # with its last reading before the pass: at a pass's start the
-            # other leg's reading as of now was in the last one's rows
-            rows = list(samples.get(oph) or [])
-            if ost.raw_last and (not rows or ost.raw_last[0] < rows[0][0]):
-                rows.insert(0, ost.raw_last)
-            if oph != ph and rows:
-                index[oph] = ([t for t, _ in rows], rows)
+        A single-phase load never has a partner and is never affected.
+        ``index`` is the pass's readings by phase (begin); only the other
+        phases' are asked."""
 
         def as_of(oph: str, ts: float):
             times, rows = index.get(oph, ((), ()))
@@ -5984,7 +6149,7 @@ class Detector:
         return judged
 
     def fold_named_fragments(self, now: float) -> List["Pair"]:
-        """Once a day (Fleet._repair): a NAMED pair of FRAGMENT_MAX_RUNS runs or fewer, last seen over
+        """Once a day (Fleet._repair): a NAMED pair of fewer than YOUNG_COUNT runs, last seen over
         NAMED_FRAGMENT_AGE_S ago, goes back into its signature - its alike twin of at least YOUNG_COUNT runs, the
         one with the most (swallow), or, alike to none, the signature's biggest such pair, which takes its energy
         as carried (as ``adopt`` moves a name's: the named load's meter never steps back, the twin's figures stay
@@ -5996,7 +6161,7 @@ class Detector:
         for frag in list(self.pairs):
             # born-in ones too, as retake_fragments takes them: 172 of Home's waited on a value that came once and
             # stayed (99 the fridge's, born in Le Hottie's Keep Warm, 2026-11-09)
-            if (not frag.name or frag.count > FRAGMENT_MAX_RUNS or now - frag.last_seen < NAMED_FRAGMENT_AGE_S
+            if (not frag.name or frag.count >= YOUNG_COUNT or now - frag.last_seen < NAMED_FRAGMENT_AGE_S
                     or frag.id in moved or frag.id in keepers):
                 continue
             kin = [o for o in self.signature_of(frag)
@@ -6021,7 +6186,7 @@ class Detector:
 
     def retake_fragments(self) -> int:
         """Once, on a library stored before ``fragments_retaken`` existed: the pairs born in a setting's value
-        that have run FRAGMENT_MAX_RUNS times or fewer and were never judged go into their alike ordinary twin, the
+        that have run fewer than YOUNG_COUNT times and were never judged go into their alike ordinary twin, the
         one with the most runs and the same name (an unnamed fragment: any). ``_judge_born`` waits for ever on
         them - ``input_lift`` answers None below INPUT_MIN_RUNS - and a named load's pairs are never pruned:
         Home's Inkubator had 275 of them, 266 of one or two runs, from a washer phase carried through 19 hours of
@@ -6029,7 +6194,7 @@ class Detector:
         Returns how many were taken back."""
         moved: Dict[int, int] = {}
         for frag in list(self.pairs):
-            if not frag.born_in or frag.born_judged or frag.count > FRAGMENT_MAX_RUNS or frag.id in moved:
+            if not frag.born_in or frag.born_judged or frag.count >= YOUNG_COUNT or frag.id in moved:
                 continue
             twin = self._fragment_twin(frag, moved)
             if twin is not None:
@@ -6169,16 +6334,32 @@ class Detector:
                 self._closed(m["ph"], st.second_rise(cluster.id, m["open"]))
         self._closed(None, [])                    # and what forming it split off (_split_rise)
 
+    def leg_balance(self) -> float:
+        """The smallest-to-largest leg ratio a multi-phase start must reach:
+        this meter's established multi-phase starts' median less
+        LEG_BALANCE_MADS spreads, never under EVENT_BALANCE; EVENT_BALANCE
+        until MIX_TEST_MIN of them are kept."""
+        rs = self.leg_ratios
+        if len(rs) < MIX_TEST_MIN:
+            return EVENT_BALANCE
+        mid = _median(rs)
+        return max(EVENT_BALANCE, mid - LEG_BALANCE_MADS * _median([abs(x - mid) for x in rs]))
+
     def _form_event(self, first: dict, pend: List[dict], window: float):
         """``first`` and whatever rose beside it within ``window`` on other
         phases become one event and get its cluster; the members leave the
         pending list. Returns (cluster, members)."""
         members, phases = [first], {first["ph"]}
+        balance = self.leg_balance()
         for q in sorted(pend, key=lambda x: abs(x["since"] - first["since"])):
             if q is first or "fall" in q or q["ph"] in phases or abs(q["since"] - first["since"]) > window:
                 continue
             ws = [m["watts"] for m in members] + [q["watts"]]
-            if min(ws) < EVENT_BALANCE * max(ws):
+            lo, hi = min(members + [q], key=lambda m: m["watts"]), max(members + [q], key=lambda m: m["watts"])
+            # the bound less what the two legs' own readings could be off by (noise_at): a kiln's legs at 3 kW
+            # agreeing to 0.996 split on 15 W of jitter without it
+            err = sum(self.phases[m["ph"]].noise_at(m["watts"]) / max(m["watts"], 1.0) for m in (lo, hi))
+            if min(ws) < max(EVENT_BALANCE, balance - err) * max(ws):
                 continue
             members.append(q)
             phases.add(q["ph"])
@@ -6193,7 +6374,12 @@ class Detector:
         cluster = self._classify_step(pattern, since, sum(m["watts"] for m in members),
                                       sum(vars_) if all(v is not None for v in vars_) else None,
                                       max(m["surge"] for m in members), window_ok=len(members) == 1,
-                                      legs=[(m["ph"], m["since"], m["watts"]) for m in members])
+                                      legs=[(m["ph"], m["since"], m["watts"]) for m in members],
+                                      at=[(m["ph"], m["since"]) for m in members])
+        if len(members) > 1 and cluster.count >= MIX_TEST_MIN:
+            ws = [abs(m["watts"]) for m in members]
+            self.leg_ratios.append(min(ws) / max(ws) if max(ws) > 0 else 1.0)
+            del self.leg_ratios[:-LEG_RATIOS_KEPT]
         conf, self.placement_conf = self.placement_conf, None
         win, self.placement_window = self.placement_window, None
         step, self.placement_step = self.placement_step, None
@@ -6610,7 +6796,8 @@ class Detector:
             cid = self._classify_step("".join(sorted(phases)), min(m["since"] for m in members),
                                       -sum(m["watts"] for m in members),
                                       sum(qs) if all(x is not None for x in qs) else None,
-                                      max(m["surge"] for m in members)).id
+                                      max(m["surge"] for m in members),
+                                      at=[(m["ph"], m["since"]) for m in members]).id
             self.placed_fall = None
             for m in members:
                 self.edge_at.setdefault(m["ph"], []).append((m["since"], cid, -m["watts"]))
@@ -6690,12 +6877,17 @@ class Detector:
             self._form_event(first, list(self._pending), self.event_window())
 
     def _classify_step(self, ph: str, since: float, watts: float, var: Optional[float], surge: float,
-                       window_ok: bool = False, legs: Optional[List[tuple]] = None) -> "StepGroup":
+                       window_ok: bool = False, legs: Optional[List[tuple]] = None,
+                       at: Optional[List[tuple]] = None) -> "StepGroup":
         """File a step - or an all-phase event, ``ph`` then being its phase
         pattern, ``watts`` its total and ``legs`` its (phase, since, watts)
         on each - as an edge (see EDGE_LAG_REACH_S) and return its cluster."""
         size = abs(watts)
         pf = size / math.hypot(size, var) if var is not None and size > 0 else None
+        trust = 1.0
+        if size > 0:
+            moved = sum(self._pv_at.get(k, 0.0) for k in (at or [(ph, since)]))
+            trust = max(0.0, 1.0 - ANGLE_GRADED * moved / size)
         events, times, numbers = self.signals or ({}, {}, {})
         learned = [n for n in events if self.window(n)]     # as of this step, not of the pass's first
         bins = int(round(2 * EDGE_LAG_REACH_S / EDGE_LAG_BIN_S))
@@ -6780,7 +6972,7 @@ class Detector:
         if self.volts_at is not None:
             vs = [v for v in (self.volts_at(p, since, watts < 0) for p in ph) if v]
             von = sum(vs) / len(vs) if vs else None
-        cluster = self._by_mixture(ph, watts > 0, size, angle, keys, kind, where, von)
+        cluster = self._by_mixture(ph, watts > 0, size, angle, keys, kind, where, von, trust)
         if cluster is None:
             cluster = StepGroup(id=self.next_edge_id, phase=ph, up=watts > 0, watts=size, keys=keys, owner=where)
             self.next_edge_id += 1
@@ -6794,10 +6986,10 @@ class Detector:
                 kind.remove(gone)
                 self.edges = [c for c in self.edges if c is not gone]
                 self._by_id = None
-        cluster.absorb(since, size, pf, surge, kinds, lags, values, angle)
+        cluster.absorb(since, size, pf, surge, kinds, lags, values, angle if trust > 0 else None, trust)
         vs = [v for v in (self.volts_at(p, since, watts < 0) if self.volts_at is not None else None for p in ph) if v]
         rows = cluster.recent
-        rows.append((size, angle, round(since, 2), round(sum(vs) / len(vs), 2) if vs else None))
+        rows.append((size, angle if trust >= 0.5 else None, round(since, 2), round(sum(vs) / len(vs), 2) if vs else None))
         while rows and ((rows[0][2] is not None and rows[0][2] < since - STEP_AGE_S)
                         or ((rows[0][2] is None or rows[0][2] < since - STEP_MIN_S) and len(rows) > STEP_MAX)):
             del rows[0]                          # in time order: only the oldest can go (_kept_steps)
@@ -6884,7 +7076,8 @@ class Detector:
         return width, max(EDGE_ANGLE_KERNEL, aerr)
 
     def _by_mixture(self, ph: str, up: bool, size: float, angle: Optional[float], keys: Dict[str, str],
-                    kind: List["StepGroup"], where: str, von: Optional[float] = None) -> Optional["StepGroup"]:
+                    kind: List["StepGroup"], where: str, von: Optional[float] = None,
+                    trust: float = 1.0) -> Optional["StepGroup"]:
         """The group of its key (phase pattern, direction, meter, the inputs the
         histogram keyed it by) a step is most likely from: within
         MIX_JOIN_WIDTHS of its centre in size and, where both are measured, in
@@ -6900,7 +7093,7 @@ class Detector:
                 z = (size * (V_NOMINAL / von) ** c.k - c.c_nom) / w
             else:
                 z = (size - c.watts) / w
-            za = (angle - c.angle) / aw if angle is not None and c.angle is not None else 0.0
+            za = trust * (angle - c.angle) / aw if angle is not None and c.angle is not None else 0.0
             if abs(z) > MIX_JOIN_WIDTHS or abs(za) > MIX_JOIN_WIDTHS:
                 continue
             score = -0.5 * (z * z + za * za) - math.log(w) + math.log(max(c.count, 1.0))
@@ -7063,16 +7256,18 @@ class Detector:
 
     def _assign_signatures(self) -> None:
         """Give every pair a signature: one of its own, joined with those of its start cluster that are
-        otherwise alike (_join_signatures). What a library stored before signatures gets on load."""
+        otherwise alike (_join_signatures). What a library stored before signatures gets on load. A library
+        whose pairs all carry one is left as stored: joining again on every load was a join pass the running
+        detector gets only at its daily rewrite, so a restart moved pairs between signatures (2026-12-09)."""
         fresh = [x for x in self.pairs if not x.signature]
         for x in fresh:
             x.signature = self._new_signature()
-        if self.pairs:
-            self._join_signatures()          # also for a library that has signatures: the neighbour join is new
+        if fresh:
+            self._join_signatures()
 
     def _join_signatures(self) -> None:
-        """One signature per start cluster and phase set: the pairs a setting's values split one load into.
-        And the several pairs one name sits on, when they are otherwise alike."""
+        """One signature per device and phase set: the pairs a setting's values split one load into. A name never
+        joins signatures: the signatures one name sits on are a family, and only the name makes it (INS-36)."""
         if self._votes is None:
             self._rebuild_votes()
         by: Dict[Tuple[int, str], List["Pair"]] = {}
@@ -7084,40 +7279,62 @@ class Detector:
             pairs.sort(key=lambda x: (not x.name, -x.count))
             for other in pairs[1:]:
                 self._join(pairs[0], other)
-        named: Dict[Tuple[str, str], List["Pair"]] = {}
-        for pair in self.pairs:
-            if pair.name:
-                named.setdefault((pair.name, pair.phases), []).append(pair)
-        for pairs in named.values():
-            pairs.sort(key=lambda x: -x.count)
-            noise = max((self.phases[p].noise for p in pairs[0].phases if p in self.phases), default=MIN_NOISE_W)
-            for other in pairs[1:]:
-                if pairs[0].alike(other, noise, inputs=False):
-                    self._join(pairs[0], other)
-        self._join_neighbours()
         self._join_shared_stops()
+        self._join_shared_starts()
 
-    def _join_neighbours(self) -> None:
-        """One signature from the pairs of start clusters that neighbour each other (SIGNATURE_REACH_MADS) on the
-        same phase set, direction and meter, when the pairs are alike: a start size that drifts is cut into
-        clusters side by side, and each cluster's runs make pairs of their own (Home's kiln, 2026-10-26:
-        seven two-phase clusters from 5.76 to 6.05 kW, seven signatures, one of them named). Nearest pairs first;
-        _join still refuses a pair kept apart on purpose, split by length or named differently."""
-        by: Dict[Tuple[str, str], List[Tuple[float, float, "Pair"]]] = {}
+    def _rises_of(self, sid: int) -> Dict[int, Dict[int, float]]:
+        """The start groups, after the daily joins, that pair ``sid``'s runs opened on: start -> {the stop group each
+        such run closed on: how many}. Runs with no stop of their own are left out: they say nothing of the stop."""
+        out: Dict[int, Dict[int, float]] = {}
+        for d, n in ((self._votes or {}).get(sid) or {}).items():
+            if d < 0:
+                row = out.setdefault(self._final((-d) // PAIR_ID_BASE), {})
+                stop = self._final((-d) % PAIR_ID_BASE)
+                row[stop] = row.get(stop, 0.0) + n
+        return out
+
+    def _fall_range(self, gid: int) -> float:
+        """A fall group's spread of sizes, watts: about its 5-95 % span, 4 of its mean absolute deviations."""
+        c = self.cluster(gid)
+        return 4.0 * c.watts_mad if c is not None else 0.0
+
+    def _join_shared_starts(self) -> None:
+        """One signature from the pairs whose runs opened on the same start group on the same phases (INS-36, the
+        owner 2026-12-02): a load whose stop differs from run to run (Home's old upright freezer). A rise group is
+        weaker evidence than a fall group - wide on purpose, and it can hold another load's starts (the hidrofor's
+        surge starts beside a 1 kW heater) - so on top of _loosely_alike each pair must close on its own stop
+        above chance (partner_evidence), their sizes are compared on the stop side (the learned stop/start ratio
+        times the start), and their rises may differ by at most JOIN_RISE_RANGES of the larger stop's range."""
+        if self._votes is None:
+            self._rebuild_votes()
+        by: Dict[Tuple[int, str], List[Tuple["Pair", int]]] = {}
         for pair in self.pairs:
-            home = self._home.get(pair.id)
-            c = self.cluster(home) if home is not None else None
-            if c is not None and c.up and c.watts >= SIGNATURE_REACH_NOISES * sum(
-                    (self.phases[p].noise or MIN_NOISE_W) if p in self.phases else MIN_NOISE_W for p in c.phase):
-                by.setdefault((c.phase, c.owner), []).append((c.watts, c.watts_mad, pair))
-        for rows in by.values():
-            pairs = sorted(((abs(w1 - w2), a, b) for i, (w1, m1, a) in enumerate(rows) for w2, m2, b in rows[i + 1:]
-                            if a.signature != b.signature and abs(w1 - w2) <= SIGNATURE_REACH_MADS * max(m1, m2)),
-                           key=lambda x: x[0])
-            for _, a, b in pairs:
-                noise = max((self.phases[p].noise for p in a.phases if p in self.phases), default=MIN_NOISE_W)
-                if a.signature != b.signature and a.alike(b, noise, inputs=False):
-                    self._join(a, b)
+            noise = sum((self.phases[p].noise or MIN_NOISE_W) if p in self.phases else MIN_NOISE_W for p in pair.phases)
+            if sum(pair.power.values()) < JOIN_STOP_NOISES * noise:
+                continue
+            starts = self._rises_of(pair.id)
+            total = sum(sum(row.values()) for row in starts.values())
+            for start, row in starts.items():
+                n = sum(row.values())
+                stop = max(row, key=row.get)
+                if n >= JOIN_STOP_MIN_RUNS and n >= JOIN_STOP_MIN_SHARE * total and self.partner_evidence(start, stop) > 0:
+                    by.setdefault((start, pair.phases), []).append((pair, stop))
+        for start_phases, rows in by.items():
+            start = start_phases[0]
+            rows.sort(key=lambda x: -x[0].count)
+            stop_w = {}
+            for pair, stop in rows:
+                r = self.pair_ratio(start, stop)
+                stop_w[pair.id] = {ph: w * math.exp(r[0]) for ph, w in pair.power.items()} if r else pair.power
+            for i, (other, s2) in enumerate(rows):
+                for keep, s1 in rows[:i]:
+                    if keep.signature == other.signature:
+                        continue
+                    reach = JOIN_RISE_RANGES * max(self._fall_range(s1), self._fall_range(s2))
+                    if abs(sum(keep.power.values()) - sum(other.power.values())) > reach:
+                        continue
+                    if self._loosely_alike(keep, other, stop_w[keep.id], stop_w[other.id]) and self._join(keep, other):
+                        break
 
     def _stops_of(self, sid: int) -> Dict[int, float]:
         """The stop groups, after the daily joins, that pair ``sid``'s runs closed on, with how many each."""
@@ -7133,9 +7350,11 @@ class Detector:
         """In how many of their remembered run windows two pairs ran at once."""
         return sum(1 for s1, e1 in a.runs for s2, e2 in b.runs if s1 < e2 and s2 < e1)
 
-    def _loosely_alike(self, a: "Pair", b: "Pair") -> bool:
-        """Alike enough to be one pair when they share a stop group (JOIN_*): the same phases, power
-        factors within a loose tolerance, lengths and per-phase watts within a factor, never running at once."""
+    def _loosely_alike(self, a: "Pair", b: "Pair", wa: Optional[Dict[str, float]] = None,
+                       wb: Optional[Dict[str, float]] = None) -> bool:
+        """Alike enough to be one signature when they share a step group (JOIN_*): the same phases, power
+        factors within a loose tolerance, lengths and per-phase watts (``wa`` / ``wb``, the pairs' own by
+        default) within a factor, never running at once."""
         if a.phases != b.phases or a is b:
             return False
         if a.pf is not None and b.pf is not None and \
@@ -7144,8 +7363,9 @@ class Detector:
         lo, hi = sorted((max(a.duration_s, 1.0), max(b.duration_s, 1.0)))
         if hi / lo > JOIN_LEN_FACTOR:
             return False
+        wa, wb = wa or a.power, wb or b.power
         for ph in a.phases:
-            x, y = sorted((max(a.power.get(ph, 0.0), 1.0), max(b.power.get(ph, 0.0), 1.0)))
+            x, y = sorted((max(wa.get(ph, 0.0), 1.0), max(wb.get(ph, 0.0), 1.0)))
             if y / x > JOIN_POWER_FACTOR:
                 return False
         return self._overlaps(a, b) <= JOIN_OVERLAP_MAX
@@ -7174,21 +7394,47 @@ class Detector:
                         break
 
     def _join(self, keep: "Pair", other: "Pair") -> bool:
-        """Put ``other``'s signature into ``keep``'s, unless the two were kept apart on purpose: named apart, a run
-        kept out of the other, or split by length. The name goes to every member."""
+        """Put ``other``'s signature into ``keep``'s, unless the two were kept apart on purpose: named apart or a run
+        kept out of the other. The name goes to every member. A length split never blocks it (INS-36 decision 4):
+        it may separate a load's runs into pairs, not the load into signatures."""
         if keep.signature == other.signature:
             return False
         fa, fb = self.signature_of(keep), self.signature_of(other)
         if len({m.name for m in fa + fb if m.name}) > 1:
             return False
+        # the signatures as wholes, not one member each, so a chain of 1.25 steps never walks off; and never two
+        # devices - a pair that ran at once with any pair of the other
+        if not self._loosely_alike(self._centroid(fa), self._centroid(fb)):
+            return False
+        if any(self._overlaps(a, b) > JOIN_OVERLAP_MAX for a in fa for b in fb):
+            return False
         apart = {m.id: {self._current(x) for x in m.apart} for m in fa + fb}    # once per member, not per pair of them
         for a in fa:
             for b in fb:
-                if (a.id in apart[b.id] or b.id in apart[a.id]
-                        or not a.takes_len(b.duration_s) or not b.takes_len(a.duration_s)):
+                if a.id in apart[b.id] or b.id in apart[a.id]:
                     return False
         self._merge_signature(other.signature, keep.signature)
         return True
+
+    @staticmethod
+    def _centroid(members: List["Pair"]) -> "Pair":
+        """A signature as one pair (_join, _reclaim): its pairs' power, power factor, spreads and length
+        (geometric) weighted by their runs, so no one member stands for it and a run more or less moves it only a
+        little. It carries no run windows: the overlap rule is asked of every member apart."""
+        if len(members) == 1:
+            return members[0]
+        wt = [max(m.count, 1) for m in members]
+        n = float(sum(wt))
+        phases = members[0].phases
+        power = {ph: sum(w * m.power.get(ph, 0.0) for w, m in zip(wt, members)) / n for ph in phases}
+        with_pf = [(w, m) for w, m in zip(wt, members) if m.pf is not None]
+        npf = float(sum(w for w, _ in with_pf))
+        pf = sum(w * m.pf for w, m in with_pf) / npf if with_pf else None
+        pf_mad = sum(w * m.pf_mad for w, m in with_pf) / npf if with_pf else 0.0
+        dur = math.exp(sum(w * math.log(max(m.duration_s, 1.0)) for w, m in zip(wt, members)) / n)
+        return Pair(id=-1, phases=phases, power=power, duration_s=dur, pf=pf, count=int(n),
+                    first_seen=min(m.first_seen for m in members), last_seen=max(m.last_seen for m in members),
+                    power_mad=sum(w * m.power_mad for w, m in zip(wt, members)) / n, pf_mad=pf_mad)
 
     def _merge_signature(self, gone: int, keep: int) -> None:
         """Every member of signature ``gone`` is ``keep``'s now, with the name and what it has seen of the values."""
@@ -7593,7 +7839,7 @@ class Detector:
             age = now - s.last_seen
             if s.name:
                 tiers[0].append(s)
-            elif s.evidence >= ESTABLISHED_EVIDENCE and age < ESTABLISHED_HORIZON_S:
+            elif (s.evidence >= ESTABLISHED_EVIDENCE or s.energy_wh >= KEEP_ENERGY_WH) and age < ESTABLISHED_HORIZON_S:
                 tiers[1].append(s)
             elif s.count < YOUNG_COUNT and age < PRUNE_GRACE_S:
                 tiers[2].append(s)
@@ -7605,11 +7851,6 @@ class Detector:
         # another, which is the lockout again wearing a different hat. What
         # bounds it in practice is reality (a house has so many loads), the
         # thirty-day horizon, and the grace period on the young.
-        if YOUNG_CAP and len(tiers[2]) > YOUNG_CAP:
-            young = sorted(tiers[2], key=lambda x: x.last_seen)
-            gone = {id(x) for x in young[:-YOUNG_CAP]}
-            tiers[3] += young[:-YOUNG_CAP]
-            tiers[2] = [x for x in tiers[2] if id(x) not in gone]     # library order kept, as without the cap
         keep = tiers[0] + tiers[1] + tiers[2]
         room = MAX_PAIRS - len(keep)
         tiers[3].sort(key=lambda x: (x.evidence, x.count, x.last_seen))
@@ -7745,14 +7986,16 @@ class Detector:
         name, n = max(((k, v) for k, v in by.items() if k), key=lambda kv: kv[1], default=(None, 0.0))
         return name if n >= LIVE_NAME_MIN_RUNS and n >= LIVE_NAME_SHARE * total else None
 
-    def filed_after(self, n: int) -> List[Tuple[str, float, float]]:
-        """(name, start, Wh) of each named session filed after the ``n``-th."""
+    def filed_after(self, n: int) -> List[Tuple[Optional[str], float, float]]:
+        """(name, start, Wh) of each session filed after the ``n``-th - name None
+        for an unnamed pair's, which LivePower still needs to settle what it
+        credited the run while it was open."""
         out = []
         for r in self.recent:
             if int(r.get("n") or 0) > n:
                 pair = self._pair(self._current(r["signature"]))
-                if pair is not None and pair.name:
-                    out.append((pair.name, r["start"], float(r.get("wh", r["kwh"] * 1000.0))))
+                out.append((pair.name if pair is not None else None, r["start"],
+                            float(r.get("wh", r["kwh"] * 1000.0))))
         return out
 
     def names(self) -> Dict[str, List[int]]:
@@ -7763,7 +8006,7 @@ class Detector:
                 out.setdefault(pair.name, []).append(pair.id)
         return out
 
-    def name_descriptors(self) -> List[dict]:
+    def name_descriptors(self, parents: Optional[Dict[str, Optional[str]]] = None) -> List[dict]:
         """What a named load would need to be recognised again.
 
         Naming a load is the one thing in the library the USER put there, and
@@ -7772,24 +8015,51 @@ class Detector:
         re-learned from history in a few minutes; a name is not."""
         # ...and the names still waiting from the last reset: one reset on
         # top of another dropped every name whose load had not run in between
-        # (Home, 2026-09-29: the floor mat, the kiln and the washer)
-        return [{"name": pair.name, "phases": pair.phases, "power": dict(pair.power),
-                 "duration_s": pair.duration_s, "pf": pair.pf}
-                for pair in self.pairs if pair.name] + [dict(o) for o in self.orphan_names]
+        # (Home, 2026-09-29: the floor mat, the kiln and the washer). Each carries where it was given
+        # (most_specific): it may come back only there (_placed_for, INS-36 5a)
+        # A signature a reset gave its name back carries on the entry it matched, once (name_from)
+        out = []
+        for pair in self.pairs:
+            if not pair.name:
+                continue
+            if pair.name_from and pair.name_from.get("name") == pair.name:
+                if pair.name_from not in out:
+                    out.append(dict(pair.name_from))
+                continue
+            out.append({"name": pair.name, "phases": pair.phases, "power": dict(pair.power),
+                        "duration_s": pair.duration_s, "pf": pair.pf,
+                        "where": most_specific(pair.locations, pair.count, parents)})
+        return out + [dict(o) for o in self.orphan_names]
 
     def carry_names(self, descriptors: List[dict]) -> None:
         """Take names into a fresh library."""
         self.orphan_names = [dict(d) for d in descriptors if d.get("name")]
 
-    def awaited(self, s: Run) -> bool:
-        """Does a name a reset carries look like this run - so that filed
-        here, its pair takes the name back (_reclaim)?"""
-        if not self.orphan_names:
+    def awaited(self, s: Run, meter: str = "main") -> bool:
+        """Does a name a reset carries, given where meter ``meter`` saw this
+        run, look like it - so that filed here, its pair takes the name back
+        (_reclaim)? A name given elsewhere is no claim on it: Sušilna's heater
+        run took Le Hottie, given on Mansarda (INS-29, INS-36 5a). A name
+        carried from before names knew their place is no less welcome anywhere
+        than it was."""
+        names = [o for o in self.orphan_names if o.get("where", meter) == meter]
+        if not names:
             return False
         noise = max((self.phases[p].noise for p in s.phases if p in self.phases), default=MIN_NOISE_W)
         probe = Pair(id=-1, phases=s.phases, power=s.power_by_phase(), duration_s=s.duration_s, pf=s.pf,
                           count=1, first_seen=s.start, last_seen=s.start)
-        return any(_described(o).alike(probe, noise) for o in self.orphan_names)
+        return any(_described(o).alike(probe, noise) for o in names)
+
+    @staticmethod
+    def _placed_for(orphan: dict, pair: "Pair") -> bool:
+        """Is ``pair`` where the waiting name was given: seen by that meter in at least half its runs (most_specific's
+        rule), or by none for a name given on the grid. One carried from before names knew their place: anywhere."""
+        where = orphan.get("where")
+        if where is None:
+            return True
+        if where == "main":
+            return not any(k * 2 >= pair.count for k in pair.locations.values())
+        return pair.locations.get(where, 0) * 2 >= pair.count
 
     def device_pair(self, s: Run) -> Optional["Pair"]:
         """The pair this run's device would take it into, filed now -
@@ -7807,13 +8077,18 @@ class Detector:
         so a name only returns to something that looks like what wore it. If
         the site really did change - the reason to reset by hand - nothing
         matches and the name simply never comes back, which is the right
-        answer rather than a special case."""
-        if pair.name or not self.orphan_names:
+        answer rather than a special case. Only a pair of a few runs
+        (NAME_RECLAIM_MIN_RUNS), where the name was given (_placed_for): one stray run
+        alike to it is no load."""
+        if pair.name or not self.orphan_names or pair.count < NAME_RECLAIM_MIN_RUNS:
             return
         for i, orphan in enumerate(self.orphan_names):
-            if described[i].phases == pair.phases and described[i].alike(pair, noise_w):
-                for m in self.signature_of(pair):
-                    m.name = orphan.get("name")
+            if described[i].phases == pair.phases and self._placed_for(orphan, pair) and described[i].alike(pair, noise_w):
+                sig = self.signature_of(pair)
+                if len(sig) > 1 and not described[i].alike(self._centroid(sig), noise_w):
+                    continue    # one member like the name, the signature it sits in not: Home's 3192, 2026-12-08
+                for m in sig:
+                    m.name, m.name_from = orphan.get("name"), dict(orphan)
                     self._touch(m.id)
                 self.orphan_names.pop(i)
                 described.pop(i)
@@ -7825,7 +8100,7 @@ class Detector:
             if pair.id == pair_id:
                 name = (name or "").strip() or None
                 for m in self.signature_of(pair):       # a signature is named, not a pair
-                    m.name = name
+                    m.name, m.name_from = name, None    # the owner's word: carried as the pairs themselves
                     self._touch(m.id)
                 return True
         return False
@@ -7851,31 +8126,19 @@ class Detector:
         return None
 
     def adopt(self, pair_id: int) -> Optional[str]:
-        """Move a name onto the pair that replaced its load.
+        """Put a name on the pair that replaced its load, too.
 
-        The old fingerprint keeps its own history - a kiln that drew 5.9 kW
-        really did draw it - but stops carrying a name nothing matches any
-        more. Its ENERGY comes along, as carried_wh rather than folded into
-        the hour and weekday charts: the meter must not step backwards when a
-        name moves, or Home Assistant reads it as a reset, while the charts
-        should still describe this behaviour rather than an average of two.
-        Its hours by the clock come along too, so the name's statistics keep
-        the old fingerprint's days (insights.named.plan_rewrite)."""
+        Both signatures keep the name (the owner, 2026-10-20; INS-22): one
+        name is one family, so each one's energy and hours count once under
+        it and nothing is carried over - the meter cannot step backwards (Home
+        Assistant reads that as a reset) since the old one's energy stays in
+        the name. Each keeps its own charts and history."""
         old = self.predecessor_of(pair_id)
         if old is None or not old.name:
             return None
         name = old.name
-        heir = next((s for s in self.pairs if s.id == pair_id), None)
-        if heir is None:
+        if not any(s.id == pair_id for s in self.pairs):
             return None
-        heir.carried_wh += old.energy_wh
-        for mine, theirs in ((heir.hourly, old.hourly), (heir.older, old.older), (heir.recovered, old.recovered)):
-            for hour, wh in theirs.items():
-                mine[hour] = mine.get(hour, 0.0) + wh
-            theirs.clear()
-        for m in self.signature_of(old):
-            m.name = None
-            self._touch(m.id)
         old.successor_id = None
         self.rename(pair_id, name)
         return name
@@ -7902,7 +8165,7 @@ class Detector:
                 "co_run": {k: _trim(v, 3) for k, v in self.co_run.items()},
                 "run_time": {str(k): _trim(v, 1) for k, v in self.run_time.items()},
                 "fall_n": {str(k): _trim(v, 3) for k, v in self.fall_n.items()},
-                "order_span": self.order_span, "order_clock": self.order_clock, "order_faded": self.order_faded,
+                "order_span": self.order_span, "leg_ratios": [_trim(x, 3) for x in self.leg_ratios], "order_clock": self.order_clock, "order_faded": self.order_faded,
                 # rises still in their event window - a pass's end no longer forms them
                 "pending_rises": [[m["ph"], i, m["since"], m["watts"], m["var"], m["surge"]] for m in self._pending
                                   for i, o in enumerate(self.phases[m["ph"]].open_edges if m["ph"] in self.phases else [])
@@ -7917,6 +8180,7 @@ class Detector:
                 # the day's runs and readings, for the day's repair (Fleet._repair): what a restart mid-day must not lose
                 "rejudge": sorted(self._rejudge), "rejudge_all": self._rejudge_all,
                 "day_log": [x.to_dict() for x in self._day_log],
+                "day_windows": {str(k): [[_trim(s, 1), _trim(e, 1)] for s, e in w] for k, w in self.day_windows.items()},
                 "day_rows": {ph: _rows_trimmed(zip(*cols), 3, 1) for ph, cols in self._day_rows.items()},
                 # the size density kept between steps, as it stands: worked out afresh it can differ by a float's last
                 # digit, and a valley cut on a plateau then lands elsewhere (see Detector._valleys)
@@ -7925,6 +8189,9 @@ class Detector:
                 # each group's segments as last cut (at its last step): _likely_meter reads those of groups it has not just stepped
                 "segs": {g: [list(x) for x in segs] for g, segs in self._segs.items()},
                 "clock": self._clock, "moved": {str(k): v for k, v in self._moved.items()},
+                # the inverters' move across the steps still waiting for their event (_classify_step's trust)
+                "pv_at": [[p, t, x] for (p, t), x in self._pv_at.items()
+                          if any(m["ph"] == p and m["since"] == t for m in self._pending)],
                 # a library without this key is retaken once on loading: Detector.retake_fragments
                 "fragments_retaken": True,
                 }
@@ -7963,6 +8230,7 @@ class Detector:
         det.run_time = {int(k): float(v) for k, v in (d.get("run_time") or {}).items()}
         det.fall_n = {int(k): float(v) for k, v in (d.get("fall_n") or {}).items()}
         det.order_span = float(d.get("order_span") or 0.0)
+        det.leg_ratios = [float(x) for x in d.get("leg_ratios") or []]
         det.order_clock, det.order_faded = d.get("order_clock"), d.get("order_faded")
         for ph, i, since, watts, var, surge in d.get("pending_rises") or []:
             opens = det.phases[ph].open_edges if ph in det.phases else []
@@ -7981,9 +8249,11 @@ class Detector:
                                 [float(x) for x in st["dens"]], None]
         det._segs = {g: [tuple(x) for x in segs] for g, segs in (d.get("segs") or {}).items()}
         det._day_log = [Run.from_dict(x) for x in d.get("day_log") or []]
+        det.day_windows = {int(k): [(float(s), float(e)) for s, e in w] for k, w in (d.get("day_windows") or {}).items()}
         det._day_rows = {ph: (array("d", (r[0] for r in rows)), array("d", (r[1] for r in rows)))
                          for ph, rows in (d.get("day_rows") or {}).items()}
         det._clock = d.get("clock")
+        det._pv_at = {(p, t): x for p, t, x in d.get("pv_at") or []}
         det._moved = {int(k): int(v) for k, v in (d.get("moved") or {}).items()}
         det._assign_signatures()
         if "rejudge_all" in d:
@@ -8029,6 +8299,88 @@ def _shared(rows: Sequence[Sequence[float]]) -> List[Sequence[float]]:
         return []
     lo, hi = (-EDGE_LAG_REACH_S + k * EDGE_LAG_BIN_S for k in (got[0], got[1] + 1))
     return [r for r in rows if lo <= r[0] < hi]
+
+
+class LivePower:
+    """Each named load's power as the energy it drew since its last write over
+    the time since (streaming spec 2026-11-11, step 3; INS-30's snapshot half).
+
+    It was a snapshot once a pass: the open runs' watts plus the energy of runs
+    filed since the last pass spread over it, so a 20 s pulse read 0 or its
+    full watts, and one seen open was counted again as filed energy (the
+    Inkubator, 2026-10-28). Now every step accrues each open run's level from
+    the last accrual on (Detector.live_runs: never from its start, which would
+    book the horizon's minutes into one write), remembered under its run
+    (meter, start); a filed run then brings its energy less what was credited
+    to it, so each run counts once and in all its filed Wh. A step's lag delays
+    the start and the stop alike, so for a run longer than the lag what was
+    credited is about its energy and the correction small. Times are the
+    data's (the readings processed to), never the wall clock: a backfill slice
+    is an hour of data read in seconds.
+
+    A load several meters see is read off the one showing the most of it, as
+    before; capped at Fleet.live_ceiling. A negative correction (a run credited
+    more than it was filed with) is carried into the next write, not shown."""
+
+    def __init__(self) -> None:
+        self.t: Optional[float] = None
+        self.marks: Dict[str, int] = {}                          # meter -> filed_n settled
+        self.credit: Dict[Tuple[str, float], Dict[str, float]] = {}  # (meter, run start) -> name -> Wh
+        self.energy: Dict[str, Dict[str, float]] = {}            # name -> meter -> Wh since its last write
+        self.shown: Dict[str, Tuple[float, float]] = {}          # name -> (written at, W)
+
+    def accrue(self, fleet: "Fleet", now: float) -> None:
+        """What every named load drew from the last accrual to ``now``."""
+        for key, det in fleet.detectors():
+            self.marks.setdefault(key, det.filed_n)          # a meter first seen: from its filings on
+        if self.t is None:
+            self.t = now
+        if now <= self.t:
+            return
+        for key, det in fleet.detectors():
+            open_keys = set()
+            for name, since, w in det.live_runs(now):
+                run = (key, since)
+                open_keys.add(run)
+                wh = w * (now - max(since, self.t)) / 3600.0
+                row = self.credit.setdefault(run, {})
+                row[name] = row.get(name, 0.0) + wh
+                mine = self.energy.setdefault(name, {})
+                mine[key] = mine.get(key, 0.0) + wh
+            for name, start, wh in det.filed_after(self.marks[key]):
+                for run in [r for r in self.credit if r[0] == key and r not in open_keys
+                            and abs(r[1] - start) <= MERGE_TOLERANCE_S]:
+                    for n, got in self.credit.pop(run).items():
+                        mine = self.energy.setdefault(n, {})
+                        mine[key] = mine.get(key, 0.0) - got
+                if name:
+                    mine = self.energy.setdefault(name, {})
+                    mine[key] = mine.get(key, 0.0) + wh
+            self.marks[key] = det.filed_n
+            # a run that vanished unfiled (a stale start, one never closed) keeps its credit a day, no longer
+            for run in [r for r in self.credit if r[0] == key and r not in open_keys and now - r[1] > 86400.0]:
+                del self.credit[run]
+        self.t = now
+
+    def due(self, fleet: "Fleet", now: float, force: bool = False) -> Dict[str, float]:
+        """name -> W of each load whose write is due at ``now`` (see
+        LIVE_WRITE_MIN_S); ``force`` writes every one (a backfill slice)."""
+        ceiling, noise = fleet.live_ceiling(), fleet.live_noise()
+        out = {}
+        for name in set(fleet.names()) | set(self.energy):
+            at, last = self.shown.get(name, (None, None))
+            span = now - at if at is not None else 0.0
+            row = self.energy.get(name, {})
+            w = max([0.0] + list(row.values())) * 3600.0 / span if span > 0 else 0.0
+            w = min(w, ceiling.get(name, w))
+            if not (force or last is None or span >= LIVE_WRITE_MAX_S
+                    or (span >= LIVE_WRITE_MIN_S and abs(w - last) > noise.get(name, MIN_NOISE_W))):
+                continue
+            if span > 0 or last is None:
+                self.energy[name] = {k: v for k, v in row.items() if v < 0.0}   # a deficit is carried
+                self.shown[name] = (now, w)
+                out[name] = w
+        return out
 
 
 # ------------------------------------------------------------------ the fleet: main meter + downstream meters
@@ -8105,6 +8457,9 @@ class Fleet:
     cadence_forced: Dict[str, bool] = field(default_factory=dict, repr=False, compare=False, metadata=DERIVED)
     # the grid's readings, reactive and PV newer than the wait, for the next pass
     _carry: Dict[str, dict] = field(default_factory=dict, repr=False, compare=False)
+    # a meter's readings fed but not yet read (Fleet.feed), for a meter that is not a main (no view); a main's wait
+    # in its fleet's _carry. Emptied by every advance up to the meter's last reading, as Fleet.process does
+    _inbox: Dict[str, dict] = field(default_factory=dict, repr=False, compare=False, metadata=DERIVED)
     # switch -> {on moment: off moment, or None while on}, as the runner last
     # read them - see SWITCH_PREFIX. Never persisted: every pass re-reads its
     # window with a lookback.
@@ -8155,8 +8510,9 @@ class Fleet:
     # house sessions not yet filed, waiting for a sub-meter partner: (when they stop waiting, session)
     unfiled: List[tuple] = field(default_factory=list)
     # (meter, its session, when) of the grid runs a meter holding several
-    # devices owned lately - a re-opened piece of one is its too (the placed claim, _decide)
-    _owned: List[tuple] = field(default_factory=list, repr=False, compare=False, metadata=DERIVED)
+    # devices owned lately - a re-opened piece of one is its too (the placed claim, _decide); saved, the same run
+    # objects as the meter's day log (from_dict)
+    _owned: List[tuple] = field(default_factory=list, repr=False, compare=False)
     # One fleet per meter others hang under - its main that meter's
     # detector, its subs the meters inside it - reading them as this one
     # reads every meter (_sync_views); and whether this is the grid's, the
@@ -8171,17 +8527,18 @@ class Fleet:
     # repairs the whole day
     _repaired_to: Optional[float] = field(default=None, repr=False, compare=False)
 
-    def process(self, main_samples, sub_samples: Dict[str, Dict[str, Sequence[Tuple[float, float]]]],
-                main_q=None, sub_q=None, now_ts: Optional[float] = None,
-                pv: Optional[Dict[str, Dict[float, float]]] = None,
-                main_q_quantum: Optional[Dict[str, float]] = None,
-                single: Optional[Dict[str, bool]] = None,
-                switches: Optional[Dict[str, Sequence[Tuple[float, Optional[float]]]]] = None,
-                numbers: Optional[Dict[str, Sequence[Tuple[float, float]]]] = None,
-                inputs: Optional[Dict[str, Sequence[Tuple[float, str]]]] = None,
-                sub_q_quantum: Optional[Dict[str, Dict[str, float]]] = None,
-                volts: Optional[Dict[str, Dict[str, Sequence[Tuple[float, float]]]]] = None) -> None:
-        """A pass over every meter's new readings, on ONE clock (2026-10-02).
+    def ingest(self, main_samples, sub_samples: Dict[str, Dict[str, Sequence[Tuple[float, float]]]],
+               main_q=None, sub_q=None, now_ts: Optional[float] = None,
+               pv: Optional[Dict[str, Dict[float, float]]] = None,
+               main_q_quantum: Optional[Dict[str, float]] = None,
+               single: Optional[Dict[str, bool]] = None,
+               switches: Optional[Dict[str, Sequence[Tuple[float, Optional[float]]]]] = None,
+               numbers: Optional[Dict[str, Sequence[Tuple[float, float]]]] = None,
+               inputs: Optional[Dict[str, Sequence[Tuple[float, str]]]] = None,
+               sub_q_quantum: Optional[Dict[str, Dict[str, float]]] = None,
+               volts: Optional[Dict[str, Dict[str, Sequence[Tuple[float, float]]]]] = None) -> float:
+        """Readings in, on ONE clock (2026-10-02); returns how far they reach - see process, which runs the
+        stream up to there (advance) and closes the pass (settle).
 
         The meters below are read as they come and the grid wait_cap_s behind
         them, so when a grid step asks what the meters did about it (the
@@ -8226,6 +8583,10 @@ class Fleet:
         self._sync_views()
         for name, rows_by_phase in sub_samples.items():
             self._keep_rows(name, rows_by_phase, end)
+            # (INS-41, the owner, 2026-12-10) a meter's 0 W is its loads off - also for one other meters hang
+            # under, whose detector is stepped as a view's main, never as a meter's reading (Hiša, with Blaž's
+            # PC's plug under it). Conservation: Fleet._shared_reading.
+            self.subs[name].zero_is_off = True
         self._keep_rows("", main_samples or {}, end)        # the grid's own, as a meter's
         events, numbers = self._signal_events()
         signals = (events, {n: [t for t, _ in evs] for n, evs in events.items()}, numbers)
@@ -8239,26 +8600,96 @@ class Fleet:
                 f._keep_rows("", sub_samples.get(name) or {}, end)
                 for n in f.subs:
                     f._keep_rows(n, sub_samples.get(n) or {}, end)
-        # a main's readings - the grid's, a meter others hang under - the last
-        # pass's held ones in front: each is read once the clock is its
-        # horizon past it (_run); the rest wait. Only the main meter needs the
-        # array: a downstream meter sees the house side of it, never the sun
+        # what one quantum of each meter's amps is worth, on the phases this pass has rows for (held ones too), as
+        # Detector.begin set it; then the pass's readings into their streams (feed), and the stream run up to how
+        # far they reach (advance)
+        for name, f in units:
+            _set_quantum(f.main, set((main_samples or {}) if not name else (sub_samples.get(name) or {}))
+                         | set(f._carry.get("rows") or {}),
+                         main_q_quantum if not name else (sub_q_quantum or {}).get(name))
+        for name in self.subs:
+            if name not in self.views:
+                _set_quantum(self.subs[name], set(sub_samples.get(name) or {}), (sub_q_quantum or {}).get(name))
+        for name, by_ph in [("", main_samples or {})] + sorted(sub_samples.items()):
+            qs = (main_q if not name else (sub_q or {}).get(name)) or {}
+            pvs = (pv or {}) if not name else {}
+            for ph, rows in by_ph.items():
+                qm, pvm = qs.get(ph) or {}, pvs.get(ph) or {}
+                for ts, w in rows:
+                    self.feed(name, ts, ph, w, qm.get(ts), pvm.get(ts))
+        return end
+
+    def process(self, main_samples, sub_samples: Dict[str, Dict[str, Sequence[Tuple[float, float]]]],
+                main_q=None, sub_q=None, now_ts: Optional[float] = None,
+                pv: Optional[Dict[str, Dict[float, float]]] = None,
+                main_q_quantum: Optional[Dict[str, float]] = None,
+                single: Optional[Dict[str, bool]] = None,
+                switches: Optional[Dict[str, Sequence[Tuple[float, Optional[float]]]]] = None,
+                numbers: Optional[Dict[str, Sequence[Tuple[float, float]]]] = None,
+                inputs: Optional[Dict[str, Sequence[Tuple[float, str]]]] = None,
+                sub_q_quantum: Optional[Dict[str, Dict[str, float]]] = None,
+                volts: Optional[Dict[str, Dict[str, Sequence[Tuple[float, float]]]]] = None) -> None:
+        """A pass: the readings in (ingest), the stream run up to how far they reach (advance), and what a pass
+        closes with (settle). The runner does the three apart - ingest and advance every second, settle on a
+        minute timer (streaming pipeline, step 2); the bench and the replay call this."""
+        end = self.ingest(main_samples, sub_samples, main_q, sub_q, now_ts, pv, main_q_quantum, single,
+                          switches, numbers, inputs, sub_q_quantum, volts)
+        self.advance(end)
+        self.settle(end)
+
+    def settle(self, end: float) -> None:
+        """What a pass closes with: each detector's finish (its edges trimmed, its pairs' successors linked) and,
+        once an hour, every pair's hours aged."""
+        for name, f in self._units():
+            f._now = self._now
+            f.main.finish({}, f.main._clock or end, f._oldest_asked())
+        for name, det in self.subs.items():
+            if name not in self.views:
+                det.finish({}, end)
+        # once an hour, every pair's hours age as a run filed now would
+        # age them: one that stopped running still lets its hours go - into
+        # older, kept for naming it one day - rather than keeping its last
+        # days in hourly, before the statistics' window, until it runs again
+        if self._now // 3600 > self._aged_to // 3600:
+            self._aged_to = self._now
+            for _, det in self.detectors():
+                for pair in det.pairs:
+                    pair.age(self._now)
+
+    def feed(self, meter: str, ts: float, phase: str, watts: float,
+             q: Optional[float] = None, pv: Optional[float] = None) -> None:
+        """One assembled reading into its meter's stream (the grid's under ""), with its reactive VAr and, for the
+        grid, the array's power at that moment - read when advance reaches it (streaming pipeline, step 1). A main's
+        - the grid's, a meter others hang under - waits in its fleet's carry until the clock is its horizon past it,
+        as a pass's held readings always did; any other meter's in the inbox until the clock reaches it."""
+        f = self if not meter else self.views.get(meter)
+        box = f._carry if f is not None else self._inbox.setdefault(meter, {})
+        box.setdefault("rows", {}).setdefault(phase, []).append((ts, watts))
+        for key, value in (("q", q), ("pv", pv)):
+            if value is not None:
+                box.setdefault(key, {}).setdefault(phase, {})[ts] = value
+
+    def advance(self, until: float) -> None:
+        """Run the stream up to ``until``: every reading fed so far and everything due, in ONE order on one clock
+        (_run). A main's readings its horizon has not yet passed, and any meter's after ``until``, stay for the next
+        call; the same readings fed in one call, in slices or a minute at a time file the same sessions."""
+        units = self._units()
+        # a main's readings - the grid's, a meter others hang under: each is read once the clock is its horizon
+        # past it (_run); the rest wait. Only the main meter has the array: a downstream meter sees the house side
+        # of it, never the sun
         streams, kept = {}, {}
         for name, f in units:
-            rows, q, quantum = ((main_samples, main_q, main_q_quantum) if not name else
-                                (sub_samples.get(name) or {}, (sub_q or {}).get(name), (sub_q_quantum or {}).get(name)))
-            rows, q, arr = f._hold_back(rows, q, pv if not name else None, math.inf)
+            rows, q, arr = f._hold_back(None, None, None, math.inf)
             kept[name] = (rows, q, arr)
-            streams[name] = f.main.begin(rows, q, arr, quantum, file=False)
+            streams[name] = f.main.begin(rows, q, arr, None, file=False)
         meters = []
         for name in sorted(self.subs):
             if name not in self.views:
-                det = self.subs[name]
-                meters += [(ts, name, ph, w) for ts, ph, w in det.begin(sub_samples.get(name) or {}, (sub_q or {}).get(name),
-                                                                        q_quantum=(sub_q_quantum or {}).get(name))]
+                box = self._inbox.pop(name, None) or {}
+                meters += [(ts, name, ph, w) for ts, ph, w in self.subs[name].begin(box.get("rows") or {}, box.get("q"))]
         meters.sort(key=lambda r: r[:3])
         self._dues, self._names = {}, [""] + sorted(self.subs)
-        first = min([end] + [r[0] for r in streams[""][:1] + meters[:1]])
+        first = min([until] + [r[0] for r in streams[""][:1] + meters[:1]])
         for _, f in units:
             if f._wait_at is None:
                 f._wait_at = math.floor(first / MODEL_REFRESH_S)
@@ -8269,28 +8700,15 @@ class Fleet:
             det._day_from = self._repaired_to
         for name, det in self.detectors():
             det.volts_at = functools.partial(self._volts_at, name)
-        done = self._run(units, streams, meters, end)
+        done, isub = self._run(units, streams, meters, until)
         for name, f in units:
             left: Dict[str, list] = {}
             for ts, ph, w in streams[name][done[name]:]:
                 left.setdefault(ph, []).append((ts, w))
-            f._hold_back(left, kept[name][1], kept[name][2], -math.inf)   # kept, with their reactive and PV values
-        self._now = max(self._now, end)
-        for name, f in units:
-            f._now = self._now
-            f.main.finish(kept[name][0], f.main._clock or end, f._oldest_asked())
-        for name, det in self.subs.items():
-            if name not in self.views:
-                det.finish(sub_samples.get(name) or {}, end)
-        # once an hour, every pair's hours age as a run filed now would
-        # age them: one that stopped running still lets its hours go - into
-        # older, kept for naming it one day - rather than keeping its last
-        # days in hourly, before the statistics' window, until it runs again
-        if self._now // 3600 > self._aged_to // 3600:
-            self._aged_to = self._now
-            for _, det in self.detectors():
-                for pair in det.pairs:
-                    pair.age(self._now)
+            f._hold_back(left, kept[name][1], kept[name][2], -math.inf, ordered=True)   # kept, with their reactive and PV values
+        for ts, name, ph, w in meters[isub:]:
+            self.feed(name, ts, ph, w, (self.subs[name]._q.get(ph) or {}).get(ts))
+        self._now = max(self._now, until)
 
     def _units(self) -> List[Tuple[str, "Fleet"]]:
         """The grid's fleet under "", then each meter's others hang under, by name."""
@@ -8320,6 +8738,16 @@ class Fleet:
             v = self.views.get(p)
             if v is None:
                 v = self.views[p] = Fleet.from_dict(self._view_states.pop(p, None))
+                # restored apart, the view's runs of its meter are copies of the very runs the grid holds for it
+                # (pending_sub, _unvoted, _owned): one object each, or a filing reaches one and not the other
+                key = lambda x: (x.phases, x.start, x.end)  # noqa: E731
+                root = {key(x): x for x in self.pending_sub.get(p, [])}
+                root.update({key(x): x for _, n, _, x in self._unvoted if n == p})
+                root.update({key(x): x for n, x, _ in self._owned if n == p})
+                one = lambda x: root.setdefault(key(x), x)  # noqa: E731
+                v.pending_main = [(t, one(x)) for t, x in v.pending_main]
+                v.unfiled = [(t, one(x)) for t, x in v.unfiled]
+                v._recent_main = [(t, one(x)) for t, x in v._recent_main]
             v.main, v.reference = self.subs[p], False
             v.subs = {n: d for n, d in self.subs.items() if self._under(n, p)}
             v.parents, v.single, v.switch_on, v.horizon_skip = self.parents, self.single, self.switch_on, self.horizon_skip
@@ -8338,7 +8766,8 @@ class Fleet:
         (_vote_phases), a horizon worked out again. At one moment the
         readings first - the mains', the grid's first, then the meters' - and
         then what is due, in that order. Returns how many of each main's
-        readings were read; the rest wait for the next pass."""
+        readings were read, and how many of the meters'; the rest wait for
+        the next advance."""
         at_ = {name: 0 for name, _ in units}
         isub = 0
         fleets = [f for _, f in units]
@@ -8357,13 +8786,16 @@ class Fleet:
                 cands += [c for c in ((f.unfiled[0][0], 1, 2, k) if f.unfiled else None,
                                       (f.pending_main[0][0], 1, 3, k) if f.pending_main else None,
                                       (f._unvoted[0][0], 1, 4, k) if f._unvoted else None,
-                                      ((f._wait_at + 1) * MODEL_REFRESH_S, 1, 5, k)) if c is not None]
+                                      # the views' horizons first: the grid's reads each view's (_wait_of), and
+                                      # read before them it took the hour-old one - Kozolec held 118 s for an
+                                      # hour after its Inverter view had dropped to 60 (2026-12-04)
+                                      ((f._wait_at + 1) * MODEL_REFRESH_S, 1, 7 if k == 0 else 5, k)) if c is not None]
             if self._repaired_to is not None:
                 cands.append((self._repaired_to + REPAIR_DAY_S + REPAIR_WAIT_S, 1, 6, 0))
             best = min(cands, default=None)               # the first of a tie, as the strict < kept
             at, cls, rank = best[:3]
             if at > end or (cls == 1 and at >= end):
-                return at_
+                return at_, isub
             self._now = max(self._now, at)
             for f in fleets:
                 f._now = f.main.horizon = self._now
@@ -8371,11 +8803,14 @@ class Fleet:
                 name, f = units[best[3]]
                 ts, ph, w = streams[name][at_[name]]
                 at_[name] += 1
+                self._shared_reading(name, f.main, ph, w)
                 f.main.step(ts, ph, w)
                 self._dues.pop(name, None)
             elif cls == 0:
                 ts, name, ph, w = meters[isub]
                 isub += 1
+                self.subs[name].zero_is_off = True
+                self._shared_reading(name, self.subs[name], ph, w)
                 self.subs[name].step(ts, ph, w)
                 self._dues.pop(name, None)
             elif rank <= 1:
@@ -8446,7 +8881,14 @@ class Fleet:
                     det._rejudge.add(det._home[pair.id])      # its device's merges are judged again (_merge_devices)
             _hint_split(det)
             det.mix_daily()                  # the groups' one-or-two tests and joins (run lifecycle)
-            det._join_signatures()             # the signatures a drifting start size cut apart (_join_neighbours)
+            det._join_signatures()             # pairs on a shared rise or fall group (_join_shared_stops / _starts)
+            # ...and the day's run windows per signature as it now stands, the last DAY_WINDOWS_DAYS days (INS-22)
+            for s in log:
+                pair = det.pair_of(s)
+                if pair is not None:
+                    det.day_windows.setdefault(pair.signature, []).append((s.start, s.end))
+            cut = b - DAY_WINDOWS_DAYS * REPAIR_DAY_S
+            det.day_windows = {k: kept for k, w in det.day_windows.items() if (kept := [x for x in w if x[1] > cut])}
 
     def _wait_of(self, name: str) -> float:
         """How far behind the meters inside it a meter is read: its own
@@ -8494,6 +8936,26 @@ class Fleet:
         if self.switch_on or self.main.inputs:
             wait = max(wait, EDGE_LAG_REACH_S)
         return min(self.wait_cap_s, wait)
+
+    def horizon_source(self) -> dict:
+        """What the horizon in force is and what sets it, for the diagnostics (the owner's
+        2026-10-30 list, item 3: tonight it could only be inferred): the seconds read behind
+        the meters, the meter whose declaring lag sets it - or the inputs' reach, or the
+        cap - and every meter's lag that counts."""
+        lags = {name: round(self._declare_lag(name), 1) for name in self.subs
+                if name not in self.horizon_skip and self._shares(name)}
+        # the same steps as _horizon, saying which one decides
+        by = max(lags, key=lags.get, default=None)
+        wait = lags.get(by, 0.0) if by is not None else 0.0
+        if (self.switch_on or self.main.inputs) and EDGE_LAG_REACH_S >= wait:
+            by, wait = "inputs", EDGE_LAG_REACH_S
+        if self.wait_cap_s < wait:
+            by, wait = "cap", self.wait_cap_s
+        # "seconds" is the horizon in force, worked out at the last MODEL_REFRESH_S step of the
+        # clock; "now" is what the lags learned since would make it
+        return {"seconds": round(self._wait, 1), "now": round(wait, 1), "set_by": by,
+                "cap": round(self.wait_cap_s, 1), "lags": lags,
+                "skipped": sorted(self.horizon_skip & set(self.subs))}
 
     def _det(self, name: str) -> Optional["Detector"]:
         """A meter's detector - the grid's under ""."""
@@ -8630,10 +9092,22 @@ class Fleet:
         hang under it, the horizon it is read behind them (_wait_of)."""
         rows = _shared(self.meter_lag.get(name) or [])
         # ...and a meter others hang under is read its own horizon behind
-        # them, which a lag learned off its own readings' times does not hold
+        # them, which a lag learned off its own readings' times does not hold.
+        # Each row is re-based on the latency in force now: most of a
+        # declaring lag is the meter's own confirmation wait (latency), which
+        # moves when its interval is measured again. Kozolec's Boiler (one
+        # reading a minute plus one per switch) was read at a 33 s interval
+        # on 11-29 and declared ~100 s late; at 5.09 s since, ~15 s - but the
+        # seven slow rows set its 95th at 99.6 s and Kozolec's horizon at
+        # 123.7 s for weeks (2026-12-04). What a row took beyond its own
+        # latency (a ramp, a wanderer's agreement) is kept.
         if rows:
-            return _lag_of(r[1] for r in rows) + self._wait_of(name)
-        return 2.0 * self._latency(name) + self._wait_of(name)
+            lat = self._latency(name)
+            return _lag_of(r[1] - r[2] + lat if len(r) > 2 else r[1] for r in rows) + self._wait_of(name)
+        # unproven: no further than the reach a lag is looked for within - a template meter whose only gaps were
+        # its dropouts (Home's Cistilna naprava, interval 37 s, latency 112 s) read 225 s and held the whole
+        # grid 243 s behind (2026-12-04), as the Server UPS and Kozolec's Bathroom IR Panel did before
+        return min(2.0 * self._latency(name), EDGE_LAG_REACH_S) + self._wait_of(name)
 
     def _learn_lags(self, at: float) -> None:
         """Each meter's lag against the grid, from the steps the two share:
@@ -8672,7 +9146,7 @@ class Fleet:
                     continue
                 rows = self.meter_lag.setdefault(name, [])
                 for g in steps:
-                    best = None
+                    best = best_st = None
                     for c in chans:
                         st = det.phases[c]
                         # its share on this one phase (_leg_gain): a total on
@@ -8687,9 +9161,11 @@ class Fleet:
                             if ((e[1] > 0) == (g[1] > 0) and abs(abs(e[1]) * gain - abs(g[1])) <= tol
                                     and (best is None or abs(e[0] - g[0]) < abs(best[0] - g[0]))
                                     and self._on_phase(name, c, e, ph)):
-                                best = e
+                                best, best_st = e, st
                     if best is not None:
-                        rows.append([round(best[0] - g[0], 2), round((best[5] if len(best) > 5 else best[4]) - g[0], 2)])
+                        # (report lag, declaring lag, the latency it was declared under - see _declare_lag)
+                        rows.append([round(best[0] - g[0], 2), round((best[5] if len(best) > 5 else best[4]) - g[0], 2),
+                                     round(best_st.latency(), 2)])
                 del rows[:-LAG_SAMPLES]
         if not self.reference:
             return                 # the grid is the reference clock: a report lag is against it
@@ -9241,6 +9717,26 @@ class Fleet:
     def _meter_single(self, name: str) -> bool:
         return self.holds_one_device(name)
 
+    def _shared_reading(self, name: str, det: "Detector", ph: str, w: float) -> None:
+        """(INS-41, the owner, 2026-12-10) A meter that holds several devices by
+        structure or declaration - one others hang under, or declared so - is,
+        like the grid, a reading many loads share: until it exports it cannot
+        draw less than nothing, and runs it carries can end unseen (floor_zero:
+        _unseen_stop, the 0.5 rule) - Hiša kept 40 runs over 3 h, 15.6 kWh, open
+        until its floor at night (12-03..10). Decided per reading, and the first
+        export sticks, so a pass's length cannot change it: taken per pass from
+        its rows, slicing Home's replay hourly moved 17,208 sessions. A guessed
+        one-device meter is left as it is (the office PC's plug, R6, 2026-10-03)."""
+        if name in self.single:
+            if self.single[name]:
+                return
+        elif not any(p == name for p in self.parents.values()):
+            return
+        st = det.phases.get(ph)
+        if st is not None:
+            st.exported = st.exported or w < -EXPORT_FLOOR_W
+            st.floor_zero = not st.exported
+
     def holds_one_device(self, name: str) -> bool:
         """Does this meter hold ONE device, as the user answered - or, where
         nobody has, as guess_one_device says? This is what hides a meter's
@@ -9374,7 +9870,7 @@ class Fleet:
         else:
             here = self.main.device_pair(m)
             prefer = here.id if here is not None and here.name else None
-            if prefer is None and not self.main.awaited(m):
+            if prefer is None and not self.main.awaited(m, name):
                 self._meter_owns(m, name, s)
                 return
         pair = self._place(m, name, prefer)
@@ -9536,7 +10032,7 @@ class Fleet:
                        for name, d in steps.items()),
                       key=lambda nd: (-totals[nd[0]][3], -abs(nd[1])))
 
-    def _hold_back(self, rows, q, pv, cut: float):
+    def _hold_back(self, rows, q, pv, cut: float, ordered: bool = False):
         """The grid's readings up to ``cut`` - wait_cap_s before how far the
         pass reaches, see process - with the last pass's held ones in front;
         the newer ones, and their reactive and PV values, are kept for the
@@ -9548,11 +10044,16 @@ class Fleet:
         them: the detector only looks them up at the readings it is handed,
         which are all at or before the cut. Copying both dicts every pass
         cost the replay, which hands over all ten days each time, five times
-        its run on the live days."""
+        its run on the live days.
+
+        The held rows are kept in order; ``ordered`` says the new ones are too
+        (advance's own, handed back): then there is nothing to sort, as at
+        every streaming step (2026-11-12: 0.39 s per 2 min at Home)."""
         held = self._carry
         out_rows, keep_rows = {}, {}
         for ph in set(rows or {}) | set(held.get("rows") or {}):
-            both = sorted(list((held.get("rows") or {}).get(ph, [])) + [tuple(r) for r in (rows or {}).get(ph, [])])
+            old, new = (held.get("rows") or {}).get(ph, []), [tuple(r) for r in (rows or {}).get(ph, [])]
+            both = old + new if (ordered or not new) and not (old and new) else sorted(list(old) + new)
             out_rows[ph] = [r for r in both if r[0] <= cut]
             keep_rows[ph] = [r for r in both if r[0] > cut]
 
@@ -10530,8 +11031,14 @@ class Fleet:
         if not rows:
             return None
         i = bisect.bisect_left(rows, (t, -math.inf))
+        # after a step, only up to the clock: a pass hands over its voltages to its end, and a step classified
+        # near it read fewer of the 30 s than one mid-pass - its group's k (_volt_k) then hung on where passes
+        # ended (Home hidden, SLICE 6 vs 1: 8,767 sessions, 2026-12-03). The detector's own clock (the readings',
+        # not the fleet's, which carries the learned wait): everything up to it is always in
+        clock = self._det(name)._clock
+        hi = t + STEP_VOLT_WIN_S if clock is None else min(t + STEP_VOLT_WIN_S, clock)
         xs = [v for _, v in (rows[bisect.bisect_left(rows, (t - STEP_VOLT_WIN_S, -math.inf)):i] if before
-                             else rows[i:bisect.bisect_right(rows, (t + STEP_VOLT_WIN_S, math.inf))])]
+                             else rows[i:bisect.bisect_right(rows, (hi, math.inf))])]
         return statistics.median(xs) if xs else None
 
     def footprint(self) -> dict:
@@ -10594,6 +11101,12 @@ class Fleet:
         det = self._det(meter)
         sts = [] if det is None else [st for p, st in det.phases.items() if phase is None or p == phase]
         bases = [st.base_load_at(st.last_ts) for st in sts if st.last_ts is not None]
+        # never above the reading held now: a plug sitting at 0 W since yesterday reports
+        # nothing new, and its base was the last hour it spoke in (INS-37); the grid's 0
+        # stays an outage
+        bases = [b if b is None or st.last_w is None or (st.last_w <= 0.0 and not det.zero_is_off)
+                 else min(b, max(st.last_w, 0.0))
+                 for b, st in zip(bases, [st for st in sts if st.last_ts is not None])]
         bases = [b for b in bases if b is not None]
         return (sum(bases) if bases else None), sum(st.floor_wh for st in sts)
 
@@ -10611,32 +11124,15 @@ class Fleet:
                 out[k] = out.get(k, 0.0) + v
         return out
 
-    def live_power(self, now_ts: float, span_s: float, marks: Dict[str, int],
-                   shown: Dict[str, List[float]]) -> Dict[str, float]:
-        """Watts each name draws now - see LIVE_NAME_SHARE. ``marks`` (meter ->
-        the last session filed at the previous reading) and ``shown`` (name ->
-        the starts of runs counted open then) are the previous reading's, and
-        are updated to this one's. A load that several meters see is read off
-        the one showing the most of it, not added up."""
-        per: Dict[str, Dict[str, float]] = {}
-        now_shown: Dict[str, List[float]] = {}
-        for key, det in self.detectors():
-            for name, since, w in det.live_runs(now_ts):
-                row = per.setdefault(name, {})
-                row[key] = row.get(key, 0.0) + w
-                now_shown.setdefault(name, []).append(since)
-            if span_s > 0:
-                for name, start, wh in det.filed_after(marks.get(key, det.filed_n)):
-                    if not any(abs(start - t) <= MERGE_TOLERANCE_S for t in shown.get(name, [])):
-                        row = per.setdefault(name, {})
-                        row[key] = row.get(key, 0.0) + wh * 3600.0 / span_s
-            marks[key] = det.filed_n
-        shown.clear()
-        shown.update(now_shown)
-        out = {name: 0.0 for name in self.names()}
-        out.update({name: max(row.values()) for name, row in per.items()})
-        ceiling = self.live_ceiling()
-        return {name: min(w, ceiling.get(name, w)) for name, w in out.items()}
+    def live_noise(self) -> Dict[str, float]:
+        """name -> how far its live power may move unwritten (LivePower): the
+        widest power spread of its pairs (Pair.power_mad), never under MIN_NOISE_W."""
+        out: Dict[str, float] = {}
+        for _, det in self.detectors():
+            for pair in det.pairs:
+                if pair.name:
+                    out[pair.name] = max(out.get(pair.name, MIN_NOISE_W), pair.power_mad)
+        return out
 
     def live_ceiling(self) -> Dict[str, float]:
         """name -> the most a read of it may show: LIVE_CAP_FACTOR times the
@@ -10716,6 +11212,7 @@ class Fleet:
                 run.append(leg)
         rows: Dict[str, dict] = {}
         out: List[dict] = []
+        told: Set[int] = set()                    # id(_Open) of the meter runs a grid run already tells
         for run in runs:
             phases = "".join(sorted(ph for ph, _, _ in run))
             watts = sum(o.watts * k for _, o, k in run)
@@ -10734,6 +11231,7 @@ class Fleet:
                             for x in sub.phases[c].open_edges:
                                 if abs(x.since - e[0]) <= 0.01:
                                     found[id(x)] = (c, x, sub.phases[c].open_scale())
+                told.update(found)
                 if found:
                     det, ref_meter = sub, meter
                     pair_ph = "".join(sorted({c for c, _, _ in found.values()}))
@@ -10762,6 +11260,54 @@ class Fleet:
             if name:
                 rows[name] = row
             out.append(row)
+        # A meter's run whose start the grid has not been read to yet: the grid is
+        # read its horizon behind its meters, so a load on a meter showed only that
+        # much later - Hisa's floor heating 69-254 s after its step though Hisa
+        # declares in ~15 s (2026-11-29/30; the owner, 2026-10-30: "a sub-meter's
+        # own run shows at the meter's latency"). Shown off the meter's own library
+        # until the grid's run of it takes the row over; filing is untouched.
+        read_to = self._now - self._wait - MERGE_TOLERANCE_S
+        pending: Dict[str, List[List[tuple]]] = {}
+        for meter, sub in sorted(self.subs.items()):
+            legs = sorted(((c, x, st.open_scale()) for c, st in sub.phases.items() for x in st.open_edges
+                           if id(x) not in told and x.since > read_to), key=lambda leg: leg[1].since)
+            mruns: List[List[tuple]] = []
+            for leg in legs:
+                run = next((r for r in mruns if abs(r[0][1].since - leg[1].since) <= MERGE_TOLERANCE_S), None)
+                if run is None:
+                    mruns.append([leg])
+                else:
+                    run.append(leg)
+            pending[meter] = mruns
+        for meter, mruns in pending.items():
+            sub, mp, one = self.subs[meter], self.phase_map(meter), self.holds_one_device(meter)
+            # the innermost meter tells a load: a circuit meter's run started with one of a meter inside it is that one
+            inner = [r[0][1].since for m, rs in pending.items() if self._under(m, meter) and m != meter for r in rs]
+            for run in mruns:
+                if any(abs(t - run[0][1].since) <= MERGE_TOLERANCE_S for t in inner):
+                    continue
+                chans = "".join(sorted(c for c, _, _ in run))
+                watts = sum(x.watts * k for _, x, k in run)
+                since = min(x.since for _, x, _ in run)
+                phases = "".join(sorted({p for c, _, _ in run for p in (mp.get(c) or "")})) or chans
+                sid = sub._guess(chans, watts, now - since)
+                pair = next((q for q in sub.pairs if q.id == sid), None) if sid is not None else None
+                name = ((pair.name if pair else None) or meter) if one else (pair.name if pair else None)
+                ref = (meter, pair.id) if pair else None
+                row = {"name": name, "ref": ref, "refs": {ref} if ref else set(),
+                       "watts": watts, "phases": phases, "since": since,
+                       "where": None if one else meter,
+                       "tag": pair.guess().tag if pair and not name else ""}
+                if name and name in rows:
+                    r = rows[name]
+                    r["watts"] += watts
+                    r["since"] = min(r["since"], since)
+                    r["refs"] |= row["refs"]
+                    r["phases"] = "".join(sorted(set(r["phases"] + phases)))
+                    continue
+                if name:
+                    rows[name] = row
+                out.append(row)
         return out
 
     def active_by_name(self, now_ts: float) -> Dict[str, float]:
@@ -10777,8 +11323,8 @@ class Fleet:
     def name_descriptors(self) -> List[dict]:
         """Every name, as a reset carries it (Detector.name_descriptors) - a
         meter's with its meter, whose detector alone may take it back."""
-        return self.main.name_descriptors() + [{**o, "meter": n} for n, det in sorted(self.subs.items())
-                                               for o in det.name_descriptors()]
+        return self.main.name_descriptors(self.parents) + [{**o, "meter": n} for n, det in sorted(self.subs.items())
+                                               for o in det.name_descriptors(self.parents)]
 
     def carry_names(self, descriptors: List[dict]) -> None:
         """Take names into a fresh fleet, each to its own meter's detector."""
@@ -10811,7 +11357,9 @@ class Fleet:
                 if s.name or not (heir or (s.count >= min_count and s.energy_wh >= min_wh)):
                     continue
                 twin = self.pair(("", twins[str(s.id)])) if str(s.id) in twins else None
-                if twin is not None and twin.name:
+                # the named twin is this load only if it holds most of its runs (most_specific's rule): Home's
+                # Susilna heater, 325 runs, was hidden behind a grid Le Hottie holding one of them (INS-29)
+                if twin is not None and twin.name and twin.locations.get(meter, 0) * 2 >= s.count:
                     continue
                 where = most_specific(s.locations, s.count, self.parents)
                 if where == "main":
@@ -10843,6 +11391,7 @@ class Fleet:
         return {"views": {p: v._state() for p, v in self.views.items()} or None,
                 "pending_main": [[t, s.to_dict()] for t, s in self.pending_main],
                 "pending_sub": {n: [s.to_dict() for s in v] for n, v in self.pending_sub.items()},
+                "owned": [[n, s.to_dict(), at] for n, s, at in self._owned],
                 "phase_votes": self.phase_votes, "phase_energy": self.phase_energy,
                 "inverter_votes": self.inverter_votes, "inverter_phases": self.inverter_phases,
                 "unfiled": [[t, s.to_dict()] for t, s in self.unfiled], "identity": self.identity,
@@ -10880,7 +11429,8 @@ class Fleet:
         f.unfiled = timed(d.get("unfiled"))
         f._sub_last = {n: dict(v) for n, v in (d.get("sub_last") or {}).items()}
         f._wait, f._wait_at = float(d.get("wait") or 0.0), d.get("wait_at")
-        f.meter_lag = {n: [list(r) for r in v] for n, v in (d.get("meter_lag") or {}).items()}
+        # rows saved without the latency they were declared under are dropped, relearned (_declare_lag, 2026-12-04)
+        f.meter_lag = {n: [list(r) for r in v if len(r) > 2] for n, v in (d.get("meter_lag") or {}).items()}
         f._lag_from = d.get("lag_from")
         f.volts = {n: {p: _Series(rows) for p, rows in byp.items()} for n, byp in (d.get("volts") or {}).items()}
         # -inf (nothing voted yet) is written as null by the store's JSON; None is "never"
@@ -10905,19 +11455,26 @@ class Fleet:
             *((k, {p: {t: x for t, x in v} for p, v in (carry.get(k) or {}).items()}) for k in ("q", "pv"))) if v}
         # a run's owner is the meter's own session, as its detector keeps it (_day_log, pending_sub, _unvoted):
         # stored apart it is a copy that the filing (its pair) never reaches
-        mine = {(n, x.phases, x.start, x.end): x for n, det in f.subs.items() for x in det._day_log}
-        mine.update({(n, x.phases, x.start, x.end): x for n, v in f.pending_sub.items() for x in v})
-        mine.update({(n, x.phases, x.start, x.end): x for _, n, _, x in f._unvoted})
-        mine.update({(n, x.phases, x.start, x.end): x for n, det in f.subs.items() for x in det.held})
+        # one object per run, the first place it is found (the meter's day log): a run two lists held is one run
+        mine = {}
+        for n, det in f.subs.items():
+            for x in det._day_log:
+                mine.setdefault((n, x.phases, x.start, x.end), x)
+        f.pending_sub = {n: [mine.setdefault((n, x.phases, x.start, x.end), x) for x in v] for n, v in f.pending_sub.items()}
+        f._owned = [(n, mine.setdefault((n, x.phases, x.start, x.end), x), at)
+                    for n, x, at in ((n, Run.from_dict(x), at) for n, x, at in d.get("owned") or [])]
+        f._unvoted = [(a, n, b, mine.setdefault((n, x.phases, x.start, x.end), x)) for a, n, b, x in f._unvoted]
+        for n, det in f.subs.items():
+            det.held = [mine.setdefault((n, x.phases, x.start, x.end), x) for x in det.held]
         # ...and the house's runs the day keeps are the very ones still waiting for a meter's answer (pending_main,
         # unfiled, recent_main): what the meter's Wh does to one it does to the other
         day = {(x.phases, x.start, x.end): x for x in f.main._day_log}
-        same = lambda x: day.get((x.phases, x.start, x.end), x)  # noqa: E731
+        same = lambda x: day.setdefault((x.phases, x.start, x.end), x)  # noqa: E731
         f.pending_main = [(t, same(x)) for t, x in f.pending_main]
         f.unfiled = [(t, same(x)) for t, x in f.unfiled]
         f._recent_main = [(t, same(x)) for t, x in f._recent_main]
         f.main.held = [same(x) for x in f.main.held]
-        for m in f.main._day_log:
+        for m in day.values():                 # every grid run the lists hold, not the day log's alone
             if m.parent_pair and isinstance(m.parent_pair[1], Run):
                 o = m.parent_pair[1]
                 m.parent_pair = (m.parent_pair[0], mine.get((m.parent_pair[0], o.phases, o.start, o.end), o))

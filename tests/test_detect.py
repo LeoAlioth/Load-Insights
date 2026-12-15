@@ -231,6 +231,33 @@ def test_a_drifting_load_is_closed_by_a_fall_a_fifth_under_its_rise():
     assert len(st._pair(T0 + 1800.0, 300.0, None, 600.0)) == 1 and st.open_edges == []
 
 
+def test_another_loads_held_drop_does_not_step_a_long_run_down():
+    """INS-40 (B), 2026-12-02: Susilna's 287 W base runs all night; two other
+    loads' falls (138 and 129 W, groups no start of the base's ever came
+    with) are held unmatched. Counted as the base stepping down, they left it
+    20 W to stop with, and an 11 W fall ended it (Home 10-08 23:08). A held
+    drop is the run's level change only where its group came above chance
+    while the run's group ran (partner evidence)."""
+    det, st = _scoring_phase((0.0, 287.0, 1))
+    st.held_drops = [(T0 + 600.0, 138.0, 5), (T0 + 700.0, 129.0, 6)]
+    st.level, st.stop_cluster = 300.0 + 287.0 - 267.0, 9
+    score, pick = st._score_held(st.open_edges[0], 11.0, T0 + 3600.0, 309.0)
+    assert pick is None and score < 0.25, (score, pick)
+
+
+def test_a_held_drop_with_partner_evidence_is_still_the_runs_level_change():
+    """The converse: Kozolec's pond EVSE lowered its charge 3,533 -> 2,883 W
+    mid-run (a -802 W drop matching nothing) and stopped -2,604 W. Where the
+    drop's group comes with the charger's runs, the stop is scored against
+    what it draws after the drop (2026-10-29)."""
+    det, st = _scoring_phase((0.0, 3568.0, 1))
+    st.held_drops = [(T0 + 3600.0, 802.0, 5)]
+    st.level, st.stop_cluster = 300.0 + 3568.0 - 802.0, 9
+    _evidence(det, 1, 5, 3600.0)
+    score, pick = st._score_held(st.open_edges[0], 2604.0, T0 + 12000.0, 300.0)
+    assert pick == [(T0 + 3600.0, 802.0, 5)] and score > 0.0, (score, pick)
+
+
 def test_a_step_down_beside_another_run_is_a_level_not_a_stop():
     """The owner's sequence (2026-10-29): 0, 2000, 2700, 1100, 400, 0. The
     -1600 is a step down of the 2 kW run (the phase still carries its 400 W
@@ -290,33 +317,70 @@ def test_a_fall_is_scored_against_what_the_run_draws_after_its_held_drops():
     """Kozolec 4 Oct: the EVSE rose 3,568 W, lowered its charge mid-run (-802 W,
     matching nothing, held) and stopped -2,604 W. Scored against its rise less
     the held drop, it closes in two levels, not booked at 2,604 W for 3.4 h
-    (the owner, 2026-10-29)."""
+    (the owner, 2026-10-29). Since INS-40 (B) only a drop whose group comes
+    with the run's group (partner evidence) is its level change."""
     det, st = _scoring_phase((0.0, 3568.0, 1))
-    st.held_drops = [(T0 + 10000.0, 802.0, None)]
+    st.held_drops = [(T0 + 10000.0, 802.0, 5)]
+    _evidence(det, 1, 5, 10000.0)
     st.stop_cluster = 9
     (run,) = st._pair(T0 + 12300.0, 2604.0, None, 300.0)
     assert [round(w) for _, w in run.levels[""]] == [3568, 2766], run.levels
     assert st.held_drops == [] and st.open_edges == []
 
 
-def test_a_single_phase_fall_never_ends_a_leg_of_a_three_phase_run():
+def test_a_single_phase_fall_ends_a_leg_only_of_a_load_not_known_to_stop_on_all_its_phases():
     """Home's EVBox (11 Oct 08:12): its A leg of 1,671 W open, a 1,751 W load
-    on A for 29 s - the fall on A alone ends that load, never the charger's leg;
-    a fall on all three phases ends it (the owner, 2026-10-29)."""
+    on A for 29 s - once the charger has a partner stop on all three phases,
+    the fall on A alone ends that load, never the charger's leg, and a fall on
+    all three ends it (the owner, 2026-10-29). Without that evidence a fall on
+    one phase ends that phase's leg (INS-41, the owner, 2026-12-10): Hiša's
+    B element, merged with a C element into one B+C start, stayed open 12 h."""
+    edges = lambda: [D.StepGroup(id=5, phase="abc", up=True, watts=5300.0), D.StepGroup(id=6, phase="a", up=True, watts=1780.0),
+                     D.StepGroup(id=9, phase="a", up=False, watts=1750.0), D.StepGroup(id=10, phase="abc", up=False, watts=5300.0)]
     det, st = _scoring_phase((0.0, 1671.0, 5), (630.0, 1782.0, 6))
-    det.edges = [D.StepGroup(id=5, phase="abc", up=True, watts=5300.0), D.StepGroup(id=6, phase="a", up=True, watts=1780.0),
-                 D.StepGroup(id=9, phase="a", up=False, watts=1750.0), D.StepGroup(id=10, phase="abc", up=False, watts=5300.0)]
-    _evidence(det, 5, 9, 600.0)                       # a partner by order, as the charger's long runs made it
+    det.edges = edges()
+    _evidence(det, 5, 10, 600.0)                      # the charger stops on all three, as its long runs showed
     st.stop_cluster = 9
     closed = st._pair(T0 + 660.0, 1751.0, None, 300.0 + 1671.0)
     assert [x.start for x in closed] == [T0 + 630.0], closed
     det, st = _scoring_phase((0.0, 1671.0, 5))
-    det.edges = [D.StepGroup(id=5, phase="abc", up=True, watts=5300.0), D.StepGroup(id=9, phase="a", up=False, watts=1750.0),
-                 D.StepGroup(id=10, phase="abc", up=False, watts=5300.0)]
+    det.edges = edges()
+    _evidence(det, 5, 10, 600.0)
     st.stop_cluster = 9
     assert st._pair(T0 + 3000.0, 1671.0, None, 300.0) == [] and len(st.open_edges) == 1
     st.held_drops, st.stop_cluster = [], 10
     assert len(st._pair(T0 + 3000.0, 1671.0, None, 300.0)) == 1 and st.open_edges == []
+    det, st = _scoring_phase((0.0, 1671.0, 5))
+    det.edges = edges()                               # no all-phase stop learned: the one-phase fall ends the leg
+    st.stop_cluster = 9
+    assert len(st._pair(T0 + 3000.0, 1671.0, None, 300.0)) == 1 and st.open_edges == []
+
+
+def test_a_multi_device_meter_is_held_to_what_it_reads_as_the_grid_is():
+    """INS-41 (the owner, 2026-12-10): Hiša's 3EM holds many loads and never
+    exports, so its runs it cannot carry end unseen as the grid's do
+    (floor_zero); one that has exported once is left alone for good, and a plug
+    declared one device keeps its own rule (R6)."""
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+    rows = {"a": [(day0 + k * 10.0, 400.0) for k in range(200)]}
+    once = {"a": [(t, -300.0 if k == 50 else w) for k, (t, w) in enumerate(rows["a"])]}
+    f = D.Fleet()
+    f.single = {"Plug": True, "Hisa": False, "Pv": False}
+    f.process({"a": [(day0 + 5.0, 900.0), (day0 + 1995.0, 900.0)]}, {"Hisa": rows, "Plug": rows, "Pv": once},
+              now_ts=day0 + 2000.0)
+    assert f.subs["Hisa"].phases["a"].floor_zero is True and f.subs["Hisa"].zero_is_off is True
+    assert f.subs["Plug"].phases["a"].floor_zero is False
+    assert f.subs["Pv"].phases["a"].floor_zero is False and f.subs["Pv"].phases["a"].exported is True
+
+
+def test_legs_must_be_as_balanced_as_the_meters_own_multi_phase_loads():
+    """INS-41: two rises 3 s apart, 1,207 W on C and 2,142 W on B (0.56), were
+    one B+C start at Hiša, whose kiln's legs read 0.96-0.97. Until the meter has
+    shown its own multi-phase loads, EVENT_BALANCE alone."""
+    det = D.Detector()
+    assert det.leg_balance() == D.EVENT_BALANCE
+    det.leg_ratios = [0.95, 0.96, 0.97, 0.98] * 5
+    assert 0.56 < det.leg_balance() < 0.95
 
 
 def _second_rise_phase(declared):
@@ -444,6 +508,25 @@ def test_a_join_keeps_what_the_joined_group_learned_of_order():
     assert det.run_time == {4: 100.0 + 0.1 * 86400.0} and det.co_run == {"4,6": 3}
     assert det.partner_evidence(4, 9) > 0.0 and det.partner_evidence(5, 9) == det.partner_evidence(4, 9)
     assert abs(det.pair_ratio(5, 9)[0] - math.log(0.86)) < 1e-9
+
+
+def test_a_step_the_inverters_moved_across_carries_no_angle():
+    """A battery inverter covering the house took a 2 kW load's step (Dom's Deye,
+    2026-11-16): the site consumption steps, the inverters' power steps with it
+    and the grid meter's reactive change is not the load's - the inverters moved
+    by the whole step, so its angle has no trust left (ANGLE_GRADED) and is not
+    kept. With the inverters steady it keeps its angle (Home's SolarEdge)."""
+    n = int(3600 / DT)
+    on = lambda s: 600 <= s < 1800                                  # noqa: E731
+    house = [(T0 + i * DT, 300.0 + (2000.0 if on(i * DT) else 0.0)) for i in range(n)]
+    q = {T0 + i * DT: 50.0 + (600.0 if on(i * DT) else 0.0) for i in range(n)}
+    angles = {}
+    for name, pv in (("moved", lambda s: 1000.0 + (2000.0 if on(s) else 0.0)), ("steady", lambda s: 1000.0)):
+        det = D.Detector()
+        det.process({"a": house}, {"a": q}, T0 + 3700, {"a": {T0 + i * DT: pv(i * DT) for i in range(n)}})
+        angles[name] = [x[1] for c in det.edges if c.up and c.watts > 1500 for x in c.recent]
+    assert angles["steady"] and all(a is not None and a > 10 for a in angles["steady"]), angles
+    assert angles["moved"] and all(a is None for a in angles["moved"]), angles
 
 
 def test_a_fall_far_from_every_run_closes_nothing():
@@ -987,6 +1070,23 @@ def test_a_rise_still_in_its_event_window_waits_across_a_restart():
     assert legs[0] == legs[1] and det.cluster(legs[0]).phase == "ac", [(c.id, c.phase) for c in det.edges]
 
 
+def test_a_waiting_steps_pv_move_survives_a_restart():
+    """INS-40, 2026-12-03: the inverters' move across a step (_pv_at, the
+    trust in its angle) is read when its event forms - after a restart, if one
+    came between. Lost, Home's 26 W rise 6 s before a restart (10-05 12:52)
+    was filed in another group, and 19,428 sessions after it moved. Kept for
+    the steps still waiting, and only for them."""
+    det = D.Detector()
+    st = det.phases["a"]
+    st.name = "a"
+    o = D._Open(T0, 40.0, None, [(T0, 40.0)])
+    st.open_edges.append(o)
+    det.note_rise(st, o)
+    det._pv_at = {("a", T0): 120.0, ("b", T0 - 600.0): 80.0}
+    det = D.Detector.from_dict(json.loads(json.dumps(det.to_dict())))
+    assert det._pv_at == {("a", T0): 120.0}, det._pv_at
+
+
 def _plug_day(busy: bool, fan: float = 0.0, watts: float = 300.0, blip: float = 0.0, leg: float = 0.0):
     """A plug's one load: +``watts`` (a 15 W wobble) for 20 hours, read every
     60 s, two seconds after the grid's 5 s readings; the grid's phase B with
@@ -1424,6 +1524,21 @@ def test_a_load_seen_downstream_is_located_there_and_one_not_seen_is_main():
     assert {s.phases: s.location for s in copy.main.pairs} == {"ac": "workshop", "b": "main"}
 
 
+def test_a_run_held_in_several_lists_comes_back_as_one_run():
+    """A meter's run sits in its day log, the grid's pending list and its owned
+    list at once; a restart that gives each list its own copy lets a filing reach
+    one copy and not the others (10-11 00:30 at Home: Mansarda's pair 89 lost)."""
+    f = D.Fleet()
+    f.subs["m"] = D.Detector()
+    r = D.Run(phases="a", start=1000.0, end=1300.0, levels={"a": [(1000.0, 500.0)]})
+    f.subs["m"]._day_log.append(r)
+    f.pending_sub["m"] = [r]
+    f._owned.append(("m", r, 1300.0))
+    g = D.Fleet.from_dict(json.loads(json.dumps(f.to_dict())))
+    x = g.subs["m"]._day_log[0]
+    assert g.pending_sub["m"][0] is x and g._owned[0][1] is x
+
+
 def test_pairs_sharing_a_name_are_one_device():
     det = D.Detector()
     a = series(1200, lambda s: 2000.0 if 100 <= s < 300 else 0.0)
@@ -1765,6 +1880,22 @@ def test_a_named_load_is_never_the_first_thing_evicted():
     assert D.ESTABLISHED_HORIZON_S > 365 * day, "a yearly load must survive its own year"
 
 
+def test_a_one_run_pair_holding_real_energy_outlives_its_grace():
+    """KEEP_ENERGY_WH (2026-12-03): a load that runs once a day - an EV charge - founds a one-run pair; past its
+    grace it ranked with the one-run blips and was evicted, though it held kWh. Now it is kept like an established
+    pair, and the blips still go weakest first."""
+    hour = 3600.0
+    cap = D.MAX_PAIRS
+    det = D.Detector()
+    det.pairs = [_pair(i, 100.0 + i, 60.0, 1, last_seen=i * hour) for i in range(cap + 5)]
+    det.pairs[2].carried_wh = 10_000.0              # one 10 kWh charge, stalest but two, long past its grace
+    det.pairs[3].carried_wh = D.KEEP_ENERGY_WH / 2  # a little energy is not enough
+    det._prune(now=(cap + 4) * hour)
+    kept = {s.id for s in det.pairs}
+    assert 2 in kept, "a one-run pair holding 10 kWh was evicted"
+    assert 3 not in kept and kept.isdisjoint({0, 1, 4, 5}), sorted({0, 1, 3, 4, 5} & kept)
+
+
 def test_a_start_is_known_by_its_own_record_and_every_pair_it_starts():
     """An open run has a start and no stop yet: its name and its meter's homes
     come from where the runs of its start went - filed as the start alone
@@ -2078,10 +2209,11 @@ def test_stored_state_carries_only_the_precision_it_has():
     assert abs(back.power["a"] - 2000.1) < 0.05 and abs((back.pf or 0) - 0.9543) < 1e-4
 
 
-def test_a_name_can_be_moved_to_the_load_that_replaced_it():
-    """The hint on its own changes nothing. Moving the name leaves the old
-    fingerprint its history and its energy - a kiln that drew 5.9 kW really
-    did draw it - but stops it answering to a name nothing matches."""
+def test_adopting_keeps_the_name_on_both_signatures_and_counts_each_once():
+    """The hint on its own changes nothing. Adopting puts the name on the load
+    that replaced it and KEEPS it on the old one (the owner, 2026-10-20; INS-22):
+    one name, two signatures, a family - so each one's energy counts once under
+    the name and nothing is carried over."""
     day = 86400.0
     det = D.Detector()
     old = _pair(1, 3000.0, 40.0, 200, pf=0.95, name="Kiln")
@@ -2094,13 +2226,13 @@ def test_a_name_can_be_moved_to_the_load_that_replaced_it():
     assert det.predecessor_of(1) is None
 
     assert det.adopt(2) == "Kiln"
-    assert new.name == "Kiln" and old.name is None
+    assert new.name == "Kiln" and old.name == "Kiln"
     assert old.successor_id is None
-    # the meter must not step backwards when a name moves - Home Assistant
-    # reads a drop as a reset - so the appliance's whole history comes along
+    # the meter never steps backwards (Home Assistant reads a drop as a reset):
+    # both still count under the name, each once
     assert det.energy_by_name() == {"Kiln": 1250.0}
-    assert new.carried_wh == 1000.0
-    # ...but the charts still describe THIS behaviour, not an average of two
+    assert new.carried_wh == 0.0 and old.carried_wh == 0.0
+    # ...and each one's charts describe its own behaviour
     assert new.hour_wh == [250.0] + [0.0] * 23
     assert old.hour_wh == [1000.0] + [0.0] * 23
     assert old.count == 200, "history is kept, only the name moves"
@@ -2829,6 +2961,15 @@ def _session(start, watts, dur, phase="a"):
     return {phase: rows}, t
 
 
+def _sessions(start, watts, dur, n=D.YOUNG_COUNT):
+    """``n`` such runs back to back: what a carried name waits for before it goes back (_reclaim, INS-36 5a)."""
+    rows, t = [], start
+    for _ in range(n):
+        got, t = _session(t, watts, dur)
+        rows += got["a"]
+    return {"a": rows}, t
+
+
 def test_a_name_outlives_the_library_it_was_written_on():
     """Naming a load is the one thing in the library the user put there. A
     reset re-learns everything else from history in minutes; it must not take
@@ -2849,7 +2990,7 @@ def test_a_name_outlives_the_library_it_was_written_on():
     # the library is thrown away and learned again from the same history
     fresh = D.Detector()
     fresh.orphan_names = orphans
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     fresh.process(samples, now_ts=t2)
     assert [s.name for s in fresh.pairs] == ["Kiln"], [s.name for s in fresh.pairs]
     assert fresh.orphan_names == [], "the name was handed back, so it is no longer waiting"
@@ -2924,14 +3065,14 @@ def test_a_rebuilt_library_gets_its_names_back():
     counts only what it gains (named.carry_reading), so it neither steps
     down nor counts the ten days twice."""
     det = D.Detector()
-    samples, t = _session(T0, 2000.0, 600.0)
+    samples, t = _sessions(T0, 2000.0, 600.0)
     det.process(samples, now_ts=t)
     assert det.rename(det.pairs[0].id, "Kompresor")
     carried = det.name_descriptors()
     fresh = D.Detector()
     fresh.carry_names(carried)
     assert fresh.energy_by_name() == {}
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     fresh.process(samples, now_ts=t2)
     assert [s.name for s in fresh.pairs] == ["Kompresor"]
     assert round(fresh.energy_by_name()["Kompresor"]) == round(det.energy_by_name()["Kompresor"])
@@ -2953,6 +3094,72 @@ def test_a_pair_a_waiting_name_passed_over_is_asked_again_once_it_changes():
     assert pair.name == "Kiln" and det.orphan_names == []
 
 
+def test_a_name_a_reset_gave_back_is_carried_as_what_it_matched_not_as_the_pair():
+    """Home, Hladilnik Hisa 2026-12-04: a reclaim names the whole signature, and at the next reset every named
+    pair became a carried name of its own - one wrong reclaim turned into many entries, 99 for one fridge. A
+    reclaimed signature now carries on the entry it matched, once; a name the owner gives carries the pair."""
+    kiln = {"name": "Kiln", "phases": "a", "power": {"a": 3000.0}, "duration_s": 48.0, "pf": None}
+    det = D.Detector()
+    det.carry_names([dict(kiln)])
+    a, b = _pair(5, 3010.0, 48.0, count=3, signature=7), _pair(6, 2600.0, 50.0, count=3, signature=7)
+    det.pairs = [a, b]
+    det._reclaim_all(10.0)
+    assert a.name == b.name == "Kiln"
+    assert det.name_descriptors() == [kiln]                           # once, as it was carried
+    back = D.Detector.from_dict(det.to_dict())
+    assert back.name_descriptors() == [kiln]                          # kept across a store
+    det.rename(a.id, "Kiln")                                          # the owner says so: the pairs themselves
+    assert sorted(o["power"]["a"] for o in det.name_descriptors()) == [2600.0, 3010.0]
+
+
+def test_a_join_is_judged_against_the_signature_as_a_whole_so_a_chain_cannot_walk_off():
+    """Home's 3192, 2026-12-08: each join compared the candidate with one member, 1.25x a step, so a 50 W fridge's
+    signature took 62, 78, 98 W ... pairs until it held a 120 W cycler. The signature as a whole decides (the owner,
+    2026-12-10): 50 W (20 runs) and 62 W average ~52 W, so 78 W is 1.5x and stays out."""
+    det = D.Detector()
+    det.pairs = [_pair(1, 50.0, count=20, signature=1), _pair(2, 62.0, count=5, signature=2),
+                 _pair(3, 78.0, count=5, signature=3), _pair(4, 96.0, count=5, signature=4)]
+    p = det.pairs
+    det._join(p[0], p[1])           # 62 against 50: alike
+    det._join(p[1], p[2])           # 78 against the signature's ~52 W
+    det._join(p[2], p[3])
+    assert [x.signature for x in p] == [1, 1, 3, 3]     # 78 is not the fridge's; 96 still joins 78 (a signature alone)
+
+
+def test_a_pair_that_ran_beside_any_member_of_a_signature_is_another_device():
+    """One device never runs twice at once: a newcomer that overlapped a member - not the oldest - is kept out, where
+    the oldest-pair head rule (250b440) asked that one pair only."""
+    det = D.Detector()
+    old = _pair(1, 50.0, count=20, signature=1, runs=[(0.0, 100.0)])
+    twin = _pair(2, 52.0, count=10, signature=1, runs=[(1000.0, 1100.0), (2000.0, 2100.0)])
+    new = _pair(3, 51.0, count=5, signature=3, runs=[(1050.0, 1150.0), (2050.0, 2150.0)])
+    det.pairs = [old, twin, new]
+    det._join(old, new)
+    assert new.signature == 3
+
+
+def test_a_waiting_name_goes_back_only_where_the_signature_as_a_whole_is_alike():
+    """Home, 2026-12-08: the fridge's 43.5 W waiting entry matched one pair of signature 3192 and the whole signature -
+    mostly a 110 W cycler - took the name back the pass after it was cleared. The signature as a whole decides, even
+    when the small pair is its oldest (the oldest-pair rule named it)."""
+    fridge = {"name": "Hladilnik", "phases": "c", "power": {"c": 45.0}, "duration_s": 900.0, "pf": None}
+    for small_first in (0.0, 50.0):
+        det = D.Detector()
+        det.carry_names([dict(fridge)])
+        small = _pair(5, 46.0, 900.0, count=4, phases="c", signature=9, first_seen=small_first)
+        big = _pair(6, 115.0, 1100.0, count=40, phases="c", signature=9, first_seen=25.0)
+        det.pairs = [small, big]
+        det._reclaim_all(5.0)
+        assert (small.name, big.name) == (None, None), small_first
+    # in a signature of its own the small pair is the whole: the name goes back
+    det = D.Detector()
+    det.carry_names([dict(fridge)])
+    small = _pair(5, 46.0, 900.0, count=4, phases="c", signature=9, first_seen=50.0)
+    det.pairs = [small]
+    det._reclaim_all(5.0)
+    assert small.name == "Hladilnik"
+
+
 def test_a_reset_on_a_reset_keeps_the_names_still_waiting():
     """Home, 2026-09-29: a second reset fifteen minutes after the first
     dropped the mat, the kiln and the washer - none had run in between, so
@@ -2964,7 +3171,7 @@ def test_a_reset_on_a_reset_keeps_the_names_still_waiting():
     first = D.Detector()
     first.carry_names(det.name_descriptors() + [{"name": "Kiln", "phases": "ac", "power": {"a": 2985.0, "c": 2937.0},
                                                  "duration_s": 23.0, "pf": 0.96}])
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     first.process(samples, now_ts=t2)                   # the compressor runs; the kiln does not
     assert [s.name for s in first.pairs] == ["Kompresor"]
     second = D.Detector()
@@ -3005,7 +3212,7 @@ def test_a_generation_bump_keeps_names():
     fresh = D.Detector()                        # what `raw = {}` leaves behind
     fresh.carry_names(orphans)
 
-    samples, t2 = _session(T0 + 100000.0, 2000.0, 600.0)
+    samples, t2 = _sessions(T0 + 100000.0, 2000.0, 600.0)
     fresh.process(samples, now_ts=t2)
     assert [x.name for x in fresh.pairs] == ["Kiln"]
     assert fresh.orphan_names == []
@@ -3798,7 +4005,7 @@ def test_a_signature_is_named_as_a_whole_and_survives_a_store():
     assert back.next_signature == det.next_signature
 
 
-def test_a_library_stored_without_signatures_gets_them_and_one_name_is_one_signature():
+def test_a_library_stored_without_signatures_gets_them_and_one_name_is_a_family():
     fleet = _fridge_through_a_washer(3)
     det = fleet.main
     big = max(det.pairs, key=lambda x: x.count)
@@ -3811,24 +4018,45 @@ def test_a_library_stored_without_signatures_gets_them_and_one_name_is_one_signa
         x.pop("family", None)
     back = D.Detector.from_dict(stored)
     assert all(x.signature for x in back.pairs)
-    assert len({x.signature for x in back.pairs if x.name == "Fridge"}) == 1
+    # the name no longer joins them (INS-36): two signatures, one family by the name
+    assert len({x.signature for x in back.pairs if x.name == "Fridge"}) == 2
+    assert sorted(back.names()["Fridge"]) == sorted([big.id, 999])
 
 
-def _drifting_kiln(sizes, noise=30.0):
-    """A detector whose two-phase kiln start is cut into one start cluster per size in ``sizes``, each with a
-    pair of its own on the phase set, the way a drifting start size is cut (Home's kiln, 2026-10-26)."""
+def test_two_signatures_named_alike_stay_two_signatures_one_family():
+    """Only a name makes a family, and a name never joins signatures (INS-36, the owner 2026-11-02 / 12-02): two
+    alike pairs of two devices, both wearing "Fridge", keep a signature each; the name lists both."""
     det = D.Detector()
-    for ph in "ac":
-        det.phases[ph] = D.PhaseState()
-        det.phases[ph].noise = noise
-    for i, w in enumerate(sizes, 1):
-        det.edges.append(D.StepGroup(id=i, phase="ac", up=True, watts=w, count=40.0, watts_mad=60.0))
-        det.pairs.append(D.Pair(id=100 + i, phases="ac", power={"a": w / 2, "c": w / 2 - 50}, duration_s=45.0,
-                                          pf=None, count=20, first_seen=T0, last_seen=T0))
-        det.pair_home[str(i)] = {100 + i: 20.0}
+    det.phases["a"] = D.PhaseState()
+    for i in (1, 2):
+        det.pairs.append(_pair(i, 120.0, dur=600.0, count=20, name="Fridge"))
+        det.pair_home[str(-(i * D.PAIR_ID_BASE + 10 + i))] = {i: 20.0}
     det._votes = None
     det._assign_signatures()
-    return det
+    assert det.pairs[0].signature != det.pairs[1].signature
+    assert det.names() == {"Fridge": [1, 2]}
+
+
+def test_a_stored_library_keeps_its_signatures_on_loading():
+    """A restart is only a pause (2026-12-09): pairs that already carry a signature come back in it. Loading once
+    ran the signature joins again on every load - a join pass the running detector gets only at its daily
+    rewrite - and moved pairs between signatures on every restart (Home, 77 sessions with the head dials on)."""
+    det = D.Detector()
+    det.phases["a"] = D.PhaseState()
+    for i in (1, 2):
+        det.pairs.append(_pair(i, 120.0, dur=600.0, count=20))
+        det.pair_home[str(-(i * D.PAIR_ID_BASE + 10 + i))] = {i: 20.0}
+    det.pair_home[str(-(1 * D.PAIR_ID_BASE + 11))][2] = 30.0        # pair 2's runs come from pair 1's device too
+    for x in det.pairs:
+        x.signature = det._new_signature()
+    stored = det.to_dict()
+    back = D.Detector.from_dict(json.loads(json.dumps(stored)))
+    assert [x.signature for x in back.pairs] == [x.signature for x in det.pairs]
+    # the same library stored before signatures is joined on loading, so the test above is not vacuous
+    for x in stored["signatures"]:
+        x.pop("family", None)
+    fresh = D.Detector.from_dict(json.loads(json.dumps(stored)))
+    assert len({x.signature for x in fresh.pairs}) == 1
 
 
 def _kiln_pulsing_fast(c_lag_s):
@@ -3861,24 +4089,6 @@ def test_the_legs_of_one_pulse_stamped_a_millisecond_apart_stop_together():
     pulse shorter than the sustain, and every later pulse of it ran on as one."""
     runs = _kiln_pulsing_fast(0.001)
     assert runs["ac"] >= 55 and runs["a"] + runs["c"] <= 3, runs
-
-
-def test_signatures_of_neighbouring_start_clusters_with_alike_pairs_are_one():
-    det = _drifting_kiln([5764.0, 5837.0, 5914.0, 6039.0])
-    assert len({x.signature for x in det.pairs}) == 1, [x.signature for x in det.pairs]
-    det.rename(101, "Kiln")
-    assert {x.name for x in det.pairs} == {"Kiln"}
-
-
-def test_signatures_of_start_clusters_further_apart_than_their_spread_stay_apart():
-    det = _drifting_kiln([5764.0, 6400.0])
-    assert len({x.signature for x in det.pairs}) == 2
-
-
-def test_a_start_too_small_for_its_noise_does_not_join_signatures():
-    """Steps a few noises tall: every cluster's spread reaches every look-alike, and nothing may be called one."""
-    det = _drifting_kiln([5764.0, 5837.0], noise=400.0)
-    assert len({x.signature for x in det.pairs}) == 2
 
 
 def test_an_all_day_load_born_in_a_rare_value_goes_back_to_its_twin():
@@ -4065,12 +4275,65 @@ def test_a_named_load_reads_its_power_while_its_run_is_still_open():
     declared, not when its run has closed - and a start whose stop never comes
     stops counting instead of sitting high (LIVE_STALE_FACTOR)."""
     fleet, t = _named_kettle()
-    marks, shown = {}, {}
-    fleet.live_power(t, 60.0, marks, shown)
     t2 = _feed(fleet, t, [(300.0, 60), (1800.0, 120)])     # on, no stop yet
-    live = fleet.live_power(t2, t2 - t, marks, shown)
-    assert 1400.0 < live["Kettle"] < 1600.0, live
+    live = D.LivePower()
+    live.accrue(fleet, t2)
+    assert live.due(fleet, t2) == {"Kettle": 0.0}            # the first write: nothing drawn since
+    live.accrue(fleet, t2 + 60.0)
+    got = live.due(fleet, t2 + 60.0)
+    assert 1400.0 < got["Kettle"] < 1600.0, got
     assert fleet.main.live_runs(t2 + 3600.0) == []           # open for an hour: no longer counted
+
+
+def test_successors_are_linked_again_only_when_the_library_moved_and_at_most_once_a_minute():
+    """Streaming spec step 4: finish runs every step now, so its whole-library walk runs when a filing or a name
+    moved the library, at most once SUCCESSOR_LINK_S of the readings' clock; the edges are trimmed to a cut floored
+    to the hour, so a step rebuilds the list about once an hour, not every second."""
+    fleet, t = _named_kettle()
+    det, calls = fleet.main, []
+    link = det._link_successors
+    det._link_successors = lambda now: (calls.append(now), link(now))
+    det._linked = None
+    det.finish({}, t)
+    det.finish({}, t + 1.0)
+    det.finish({}, t + 120.0)
+    assert calls == [t], calls                               # nothing filed since: never again
+    det.filed_n += 1                                         # a filing...
+    det.finish({}, t + 130.0)
+    assert calls == [t, t + 130.0], calls
+    det.filed_n += 1
+    det.finish({}, t + 150.0)
+    assert calls == [t, t + 130.0], calls                    # ...but not within the minute
+    det.finish({}, t + 190.0)
+    assert calls == [t, t + 130.0, t + 190.0], calls
+    hour = (t - D.SWITCH_MEMORY_S) // 3600.0 * 3600.0
+    old, new = (hour - 1.0, 1, 100.0), (hour + 1.0, 2, 100.0)
+    det.edge_at["b"] = [old, new]
+    det.finish({}, t + 200.0, oldest=hour + 1.0 + D.SWITCH_MEMORY_S)
+    assert det.edge_at["b"] == [new], det.edge_at            # behind the hour's cut: gone
+    kept = det.edge_at["b"]
+    det.finish({}, t + 200.0, oldest=hour + 1800.0 + D.SWITCH_MEMORY_S)
+    assert det.edge_at["b"] is kept                          # the same hour: not rebuilt, though older than oldest
+    det.finish({}, t + 200.0, oldest=hour + 3601.0 + D.SWITCH_MEMORY_S)
+    assert det.edge_at["b"] == [], det.edge_at               # the next hour: trimmed
+
+
+def test_live_power_is_written_when_it_moves_at_most_every_5_s_and_at_least_every_60_s():
+    """The streaming spec's decision 1 (the owner, 2026-11-11): LIVE_WRITE_MIN_S,
+    LIVE_WRITE_MAX_S, and between them only a move past the load's own noise."""
+    fleet, t = _named_kettle()
+    t2 = _feed(fleet, t, [(300.0, 60), (1800.0, 120)])     # the kettle is on
+    live = D.LivePower()
+    live.accrue(fleet, t2)
+    assert live.due(fleet, t2) == {"Kettle": 0.0}
+    live.accrue(fleet, t2 + 3.0)
+    assert live.due(fleet, t2 + 3.0) == {}                   # under 5 s: never, however far it moved
+    live.accrue(fleet, t2 + 10.0)
+    assert 1400.0 < live.due(fleet, t2 + 10.0)["Kettle"] < 1600.0     # moved: written at once
+    live.accrue(fleet, t2 + 20.0)
+    assert live.due(fleet, t2 + 20.0) == {}                  # steady: not again...
+    live.accrue(fleet, t2 + 70.0)
+    assert 1400.0 < live.due(fleet, t2 + 70.0)["Kettle"] < 1600.0     # ...until 60 s have passed
 
 
 def test_open_starts_never_add_up_to_more_than_the_phase_carries():
@@ -4101,9 +4364,10 @@ def test_a_named_loads_live_power_never_reads_far_above_its_pairs():
     the ceiling does: LIVE_CAP_FACTOR times its strongest pair."""
     import copy
     fleet, t = _named_kettle()
-    marks, shown = {}, {}
-    fleet.live_power(t, 60.0, marks, shown)
     t2 = _feed(fleet, t, [(300.0, 60), (1800.0, 120)])     # the kettle is on
+    live = D.LivePower()
+    live.accrue(fleet, t2)
+    live.due(fleet, t2)
     st = next(x for x in fleet.main.phases.values() if x.open_edges)
     st.baseline = None
     for _ in range(4):
@@ -4114,8 +4378,9 @@ def test_a_named_loads_live_power_never_reads_far_above_its_pairs():
     excess = st.level - st.base_load_at(t2)
     assert sum(w for _, _, w in fleet.main.live_runs(t2)) <= excess + 1e-6
     assert all(w < top for _, _, w in fleet.main.live_runs(t2))
-    live = fleet.live_power(t2, t2 - t, marks, shown)["Kettle"]
-    assert 0.9 * top < live <= D.LIVE_CAP_FACTOR * top + 1e-6, (live, top)
+    live.accrue(fleet, t2 + 60.0)
+    got = live.due(fleet, t2 + 60.0)["Kettle"]
+    assert 0.9 * top < got <= D.LIVE_CAP_FACTOR * top + 1e-6, (got, top)
 
 
 def test_an_open_start_stops_counting_after_the_usual_run_not_the_longest_ever_seen():
@@ -4135,18 +4400,33 @@ def test_an_open_start_stops_counting_after_the_usual_run_not_the_longest_ever_s
 
 def test_a_named_run_that_began_and_ended_between_two_readings_comes_in_as_its_energy():
     """A run no reading saw open still counts, spread over the stretch (the
-    kiln's 44 s pulses, 2026-09-18) - and one a reading did see open is not
-    counted again when it closes."""
+    kiln's 44 s pulses, 2026-09-18) - and one a reading did see open counts
+    once: what it was credited open, and at its filing the rest of its filed
+    energy (LivePower, 2026-11-12), so the written power integrates to the
+    filed Wh. It was counted open and then again as filed energy (INS-30)."""
     fleet, t = _named_kettle()
-    marks, shown = {}, {}
-    fleet.live_power(t, 60.0, marks, shown)
+    before = fleet.energy_by_name()["Kettle"]
+    live = D.LivePower()
+    live.accrue(fleet, t)
+    live.due(fleet, t)
+    shown = []
     t2 = _feed(fleet, t, [(300.0, 60), (1800.0, 300), (300.0, 600)])   # a whole run inside one stretch
-    got = fleet.live_power(t2, t2 - t, marks, shown)["Kettle"]
+    live.accrue(fleet, t2)
+    got = live.due(fleet, t2)["Kettle"]
+    shown.append(got * (t2 - t))
     assert abs(got - 1500.0 * 300.0 / (t2 - t)) < 0.15 * 1500.0 * 300.0 / (t2 - t), got
     t3 = _feed(fleet, t2, [(1800.0, 120)])
-    assert fleet.live_power(t3, t3 - t2, marks, shown)["Kettle"] > 1400.0          # seen open...
+    live.accrue(fleet, t3)
+    got = live.due(fleet, t3)["Kettle"]
+    shown.append(got * (t3 - t2))
+    assert got > 1300.0, got                                                       # seen open...
     t4 = _feed(fleet, t3, [(1800.0, 180), (300.0, 600)])
-    assert fleet.live_power(t4, t4 - t3, marks, shown)["Kettle"] == 0.0             # ...so not again once filed
+    live.accrue(fleet, t4)
+    got = live.due(fleet, t4)["Kettle"]
+    shown.append(got * (t4 - t3))
+    assert 0.0 < got < 1500.0 * 300.0 / (t4 - t3), got                            # ...the rest of it once filed
+    filed = fleet.energy_by_name()["Kettle"] - before
+    assert abs(sum(shown) / 3600.0 - filed) < 0.01 * filed, (sum(shown) / 3600.0, filed)
 
 
 def test_a_load_powered_through_a_switch_is_not_given_a_run_the_switch_was_off_for():
@@ -4529,12 +4809,35 @@ def test_the_grid_is_read_as_far_behind_as_its_slowest_meter_needs():
     assert f._horizon() == 35.0
     f.meter_lag["Workshop boiler"] = [[3.0, 400.0]] * D.LAG_MIN_SAMPLES     # slow, learned: the cap
     assert f._horizon() == D.METER_WAIT_CAP_S
+    f._wait = f._horizon()
+    assert f.horizon_source()["set_by"] == "cap"                       # the diagnostics say what sets it
     f.horizon_skip = {"Workshop boiler"}
     assert f._horizon() == 35.0
+    f._wait = f._horizon()
+    src = f.horizon_source()
+    assert (src["seconds"], src["now"], src["set_by"], src["skipped"]) == (35.0, 35.0, "Hidrofor", ["Workshop boiler"]), src
     f.switch_on[D.SWITCH_PREFIX + "climate.mat"] = {T0: None}
     assert f._horizon() == D.EDGE_LAG_REACH_S
     f.wait_cap_s = 0.0
     assert f._horizon() == 0.0
+
+
+def test_a_declaring_lag_learned_under_an_older_latency_is_read_at_the_latency_now():
+    """Kozolec's Boiler reports once a minute plus at every switch. Read at a
+    33 s interval on 11-29 it declared ~100 s after the grid; at 5.09 s
+    since, ~15 s. Its seven slow rows set its 95th at 99.6 s and Kozolec's
+    horizon at 123.7 s (2026-12-04). A row keeps what it took beyond the
+    latency it was declared under, and is read at the latency now; rows
+    saved without one are dropped on load and relearned."""
+    f = D.Fleet()
+    f.wait_cap_s = D.METER_WAIT_CAP_S
+    f.subs["Boiler"] = D.Detector()
+    f.subs["Boiler"].phases["a"].interval = 5.0                      # latency 15 s now
+    f.meter_lag["Boiler"] = [[1.0, 16.0, 15.0]] * 18 + [[1.0, 101.0, 99.0]] * 4   # 4 under the old latency
+    assert f._declare_lag("Boiler") == 17.0                           # 2 s beyond its latency, at 15 s
+    f.meter_lag["Boiler"] = [[1.0, 101.0]] * D.LAG_MIN_SAMPLES       # an old store's rows
+    g = D.Fleet.from_dict(f.to_dict())
+    assert not g.meter_lag.get("Boiler")
 
 
 def test_a_meter_that_never_shares_a_step_does_not_set_the_horizon():
@@ -4550,9 +4853,9 @@ def test_a_meter_that_never_shares_a_step_does_not_set_the_horizon():
     f.meter_lag["Hisa"] = [[1.0, 28.5]] * D.LAG_MIN_SAMPLES
     f.meter_lag["Mansarda"] = [[1.0, 26.7]] * D.LAG_MIN_SAMPLES
     assert f._horizon() == 28.5
-    assert f._declare_lag("Server UPS") == 360.0                    # what a session waits for it, not the grid
+    assert f._declare_lag("Server UPS") == D.EDGE_LAG_REACH_S       # unproven: capped at the reach, not 360 s
     f.meter_lag["Server UPS"] = [[2.0, 70.0]]                         # one step shared: it does take part, at its fallback
-    assert f._horizon() == D.METER_WAIT_CAP_S
+    assert f._horizon() == D.EDGE_LAG_REACH_S                         # was the 300 s cap
 
 
 def test_a_meters_lag_is_learned_from_the_steps_it_shares_with_the_grid():
@@ -4573,7 +4876,7 @@ def test_a_meters_lag_is_learned_from_the_steps_it_shares_with_the_grid():
     f.wait_cap_s = D.METER_WAIT_CAP_S
     f._learn_lags(T0 + 600.0 * 30 + D.LAG_REACH_S + 1.0)
     rows = f.meter_lag["Hidrofor"]
-    assert len(rows) == 31 and all(r == [1.5, 12.0] for r in rows[:30]) and rows[30][0] == 2.0, rows[-3:]
+    assert len(rows) == 31 and all(r[:2] == [1.5, 12.0] for r in rows[:30]) and rows[30][0] == 2.0, rows[-3:]
     assert plug.lag == 1.5 and plug.latency() == 30.0              # never under three of its repeat intervals
     assert f._horizon() == 12.0
 
@@ -4604,7 +4907,8 @@ def test_a_meters_lag_is_where_its_shared_steps_pile_up_among_chance():
     assert len(f.meter_lag["Mansarda"]) == 60
     st = m.phases["a"]
     assert st.lag == 3.0 and st.lead == 0.0, (st.lag, st.lead)
-    assert f._horizon() == 8.0
+    # declared 8 s on under a 1.5 s latency; the lag learned here makes it 3 s now (_declare_lag)
+    assert f._horizon() == 8.0 - 1.5 + 3.0
     f.meter_lag["Mansarda"] = [[-55.0 + (k * 7) % 110, 60.0] for k in range(60)]   # all chance
     assert not D._shared(f.meter_lag["Mansarda"]) and f._horizon() == 0.0
 
@@ -5167,6 +5471,63 @@ def _kw(det):
     return [x for x in det.pairs if abs(sum(x.power.values()) - 1000.0) < 150.0]
 
 
+def test_a_named_grid_twin_holding_one_stray_run_does_not_hide_a_meters_load():
+    """INS-29, Home's Susilna heater (2026-10-28): 325 runs on its plug, never
+    offered for naming, because Fleet.identity pointed it at a grid pair named
+    Le Hottie that held ONE of its runs. A named twin hides a meter's pair only
+    when it holds at least half of that pair's runs - most_specific's rule."""
+    f = _tree_fleet()
+    his = f.subs["Hiša"]
+    kw = _kw(his)[0]
+    twin = next(x for x in f.main.pairs if not x.name)
+    twin.name = "Le Hottie"
+    f.identity.setdefault("Hiša", {})[str(kw.id)] = twin.id
+    offered = lambda: [r for rows in f.namable(lambda m: m == "Blaž PC", 2, 50.0).values() for r, _ in rows]  # noqa: E731
+    twin.locations = {"Hiša": 1}
+    assert kw.count >= 4 and ("Hiša", kw.id) in offered(), (kw.count, offered())
+    twin.locations = {"Hiša": (kw.count + 1) // 2}
+    assert ("Hiša", kw.id) not in offered()            # a twin with most of its runs: that named load already
+
+
+def _carried(where):
+    """A fresh _tree_fleet whose grid carries the name "Le Hottie" over a reset, described as the 1 kW load and given
+    ``where`` (INS-29 leftover, INS-36 5a: Sušilna's heater run on grid #628 took Le Hottie, given on Mansarda)."""
+    f = D.Fleet()
+    f.wait_cap_s = D.METER_WAIT_CAP_S
+    f.main.carry_names([{"name": "Le Hottie", "phases": "a", "power": {"a": 1000.0}, "duration_s": 600.0, "pf": None,
+                         "where": where}])
+    return _tree_fleet(12, f)
+
+
+def test_a_carried_name_does_not_take_a_run_its_meter_owns():
+    f = _carried("Mansarda")
+    assert not _kw(f.main), [(x.id, x.power, x.count, x.name) for x in _kw(f.main)]   # the runs stay Hiša's
+    assert not any(x.name for x in f.main.pairs) and [o["name"] for o in f.main.orphan_names] == ["Le Hottie"]
+    f = _carried("Hiša")                  # given where the run's meter is: the grid keeps the runs for the name
+    assert _kw(f.main) and all(x.locations == {"Hiša": x.count} for x in _kw(f.main))
+
+
+def test_a_carried_name_waits_for_a_pair_of_a_few_runs():
+    """One stray run is no load: a carried name goes back only to a pair of NAME_RECLAIM_MIN_RUNS runs or more."""
+    det = D.Detector()
+    det.carry_names([{"name": "Kettle", "phases": "a", "power": {"a": 2000.0}, "duration_s": 120.0, "pf": None,
+                      "where": "main"}])
+    rows = series(4 * 3600, lambda s: 2000.0 if (s % 3600.0) >= 600.0 and (s % 3600.0) < 720.0 else 0.0)
+    det.process({"a": [r for r in rows if r[0] < T0 + 3600.0]}, now_ts=T0 + 3600.0)
+    assert [x.count for x in det.pairs] == [1] and not det.pairs[0].name
+    det.process({"a": [r for r in rows if T0 + 3600.0 <= r[0] < T0 + 2 * 3600.0]}, now_ts=T0 + 2 * 3600.0)
+    assert [(x.count, x.name) for x in det.pairs] == [(2, None)], [(x.count, x.name) for x in det.pairs]
+    det.process({"a": [r for r in rows if r[0] >= T0 + 2 * 3600.0]}, now_ts=T0 + 4 * 3600.0)
+    assert [(x.count, x.name) for x in det.pairs] == [(4, "Kettle")], [(x.count, x.name) for x in det.pairs]
+
+
+def test_a_named_pair_carries_where_it_was_given():
+    f = _tree_fleet()
+    pair = max(f.main.pairs, key=lambda x: x.count)
+    pair.name, pair.locations = "Boiler", {"Hiša": pair.count}
+    assert [d.get("where") for d in f.name_descriptors() if d["name"] == "Boiler"] == ["Hiša"]
+
+
 def test_a_load_inside_a_circuit_is_the_circuits_own_and_is_named_there():
     """Mansarda's fridge and freezer (2026-10-03: "if a same load is
     detected by both meters, shouldn't the reading collapse into a single
@@ -5210,7 +5571,13 @@ def test_a_load_inside_a_circuit_is_the_circuits_own_and_is_named_there():
     f._steps_over = lambda m, c, ph, since, up: [(t - 60.0, 1000.0, None, t - 60.0, t - 55.0)]   # Hiša's rise
     assert f.active_by_name(t) == {"Bojler": 1000.0}, f.active_by_name(t)
     grid.open_edges = []
+    f._now, f._wait = t, 0.0                      # the grid has been read to now
     assert f.active_by_name(t) == {}, "Hiša's run without the grid's is not a running load"
+    # ...unless the grid has not been read as far as its start yet (its horizon behind the
+    # meters): then Hiša's own run is what is running, until the grid's run takes over
+    f._wait = 180.0
+    got = f.active_by_name(t)
+    assert set(got) == {"Bojler"} and abs(got["Bojler"] - 1000.0) < 0.01, got
 
 
 LINK = "/config/integrations/integration/load_insights#config_entry=E"
@@ -5318,6 +5685,35 @@ def test_running_unmatched_meter_run():
     assert rows[0]["ref"] == ("", 42)
 
 
+def test_a_meter_run_the_grid_has_not_read_yet_shows_at_once():
+    """Item 3 of the owner's 2026-10-30 list: the grid is read its horizon behind its meters, so a
+    load on a meter showed only once the grid's run of it opened - Hisa's floor heating 69-254 s
+    after its step (2026-11-29/30) though Hisa declares in ~15 s. A meter's run newer than what the
+    grid has been read to is listed off the meter's own library until the grid's run takes over."""
+    f = _running_fleet([], {"Mansarda": _mansarda("Hladilnik")}, {"Mansarda": False})
+    f._now, f._wait = T0 + 110.0, 180.0           # the grid read to T0 - 70: Mansarda's start not yet
+    rows = f.running(T0 + 110.0)
+    assert len(rows) == 1, rows
+    r = rows[0]
+    assert (r["name"], r["where"], r["watts"], r["since"], r["refs"]) == (
+        "Hladilnik", "Mansarda", 95.0, T0 + 100.0, {("Mansarda", 11)})
+    assert f.active_by_name(T0 + 110.0) == {"Hladilnik": 95.0}
+    # the grid read past its start and told nothing of it: the grid's word stands, no row
+    f._now = T0 + 400.0
+    assert f.running(T0 + 400.0) == []
+
+
+def test_a_pending_load_is_told_by_the_innermost_meter_only():
+    """A plug inside a circuit meter: both opened a run of one start; the plug's is the row."""
+    circuit = _mansarda(None)
+    plug = _mansarda("Hladilnik")
+    f = _running_fleet([], {"Hisa": circuit, "Plug": plug}, {"Hisa": False, "Plug": False})
+    f.parents = {"Plug": "Hisa"}
+    f._now, f._wait = T0 + 110.0, 180.0
+    rows = f.running(T0 + 110.0)
+    assert [(r["name"], r["where"]) for r in rows] == [("Hladilnik", "Plug")], rows
+
+
 def test_running_same_name_merges():
     f = _running_fleet([("a", _open(T0, 1000.0)), ("c", _open(T0 + 600.0, 1000.0))])
     f.main.pairs = [_pair(1, 1000.0, phases="a", name="Pec", dur=3600.0),
@@ -5396,7 +5792,11 @@ def test_a_name_given_on_the_grid_stays_on_the_grid():
     f.carry_names([{"name": "Bojler", "phases": "a", "power": {"a": 1000.0}, "duration_s": 600.0, "pf": None}])
     _tree_fleet(f=f)
     kw = _kw(f.main)
-    assert len(kw) == 1 and kw[0].name == "Bojler" and kw[0].count >= 4, [(x.id, x.name, x.count) for x in kw]
+    named = [x for x in kw if x.name == "Bojler"]
+    # the name waits for a pair of NAME_RECLAIM_MIN_RUNS runs (INS-36 5a): the runs kept for it before then may leave a
+    # younger pair beside it
+    assert len(named) == 1 and named[0].count >= 4, [(x.id, x.name, x.count) for x in kw]
+    assert all(x.count < D.NAME_RECLAIM_MIN_RUNS for x in kw if not x.name), [(x.id, x.name, x.count) for x in kw]
     assert not f.main.orphan_names
     his = _kw(f.subs["Hiša"])
     groups = f.namable(lambda m: m == "Blaž PC", 2, 50.0)
@@ -5950,7 +6350,7 @@ def test_a_lag_is_learned_only_within_the_reach():
         _declare(plug, (t + 20.0, 880.0, None, t + 10.0, t + 20.0, t + 30.0))     # a late report, 20 s on
     f._learn_lags(T0 + 700.0 * 61 + D.LAG_REACH_S + 1.0)
     rows = f.meter_lag["Plug"]
-    assert len(rows) == 30 and all(r == [20.0, 30.0] for r in rows), rows[:3]
+    assert len(rows) == 30 and all(r[:2] == [20.0, 30.0] for r in rows), rows[:3]
 
 
 def test_a_run_that_settles_to_its_meters_size_is_that_meters():
@@ -6476,6 +6876,33 @@ def test_a_run_across_midnight_is_repaired():
     assert det._day_log == []
 
 
+def test_the_days_repair_keeps_each_signatures_run_windows_for_three_days():
+    """INS-22: the daily repair keeps each signature's run windows of the finished day (Detector.day_windows),
+    the last DAY_WINDOWS_DAYS days only - the join rule's overlap test (autoname.join_target) reads them. Stored."""
+    fleet = D.Fleet()
+    det = fleet.main
+    det.pairs = [_pair(1, 70.0, 480.0, count=40, signature=7), _pair(2, 72.0, 1200.0, count=40, signature=8)]
+    old = D._cap_day, D._recover_day
+    D._cap_day = D._recover_day = lambda *x: None
+    try:
+        for day in range(4):
+            a = T0 + day * D.REPAIR_DAY_S
+            det._day_log = [D.Run(phases="a", start=a + 600.0, end=a + 1080.0, levels={}, pair_id=1),
+                            D.Run(phases="a", start=a + 3600.0, end=a + 4800.0, levels={}, pair_id=2),
+                            D.Run(phases="a", start=a + 7200.0, end=a + 7680.0, levels={}, pair_id=1)]
+            fleet._repair(a, a + D.REPAIR_DAY_S)
+            if day == 1:
+                assert det.day_windows == {7: [(T0 + 600.0, T0 + 1080.0), (T0 + 7200.0, T0 + 7680.0),
+                                               (a + 600.0, a + 1080.0), (a + 7200.0, a + 7680.0)],
+                                           8: [(T0 + 3600.0, T0 + 4800.0), (a + 3600.0, a + 4800.0)]}, det.day_windows
+    finally:
+        D._cap_day, D._recover_day = old
+    assert sorted({int((s - T0) // D.REPAIR_DAY_S) for w in det.day_windows.values() for s, _ in w}) == [1, 2, 3]
+    assert len(det.day_windows[7]) == 6 and len(det.day_windows[8]) == 3
+    assert D.Detector.from_dict(det.to_dict()).day_windows == det.day_windows
+    assert D.Detector.from_dict({"phases": {}}).day_windows == {}          # an old library loads with none
+
+
 def _repair_history():
     """Three days of a pulser, and each day at 10:00 a 1 kW start that nothing
     steps down: it fades to 600 W over two hours and holds there until 20:00,
@@ -6954,11 +7381,154 @@ def test_the_base_load_is_the_hour_of_days_minimum_not_the_idle_floor():
     assert 100.0 < edge < 500.0, edge
     assert D.PhaseState.from_dict(st.to_dict()).base_load_at(day0 + 3 * 86400.0 + 3600.0 * 2.5) == night
     # ten days kept: the first day's lower night falls out of the table after BASE_LOAD_DAYS more
-    for d in range(3, 3 + D.BASE_LOAD_DAYS):
+    # (one day more than the table holds: day 3 kept the night's 100 W held from 23:50
+    # through the hours before the outage reading - INS-37's held value - and drops out too)
+    for d in range(3, 4 + D.BASE_LOAD_DAYS):
         for k in range(24 * 6):
             st.process(day0 + d * 86400.0 + k * 600.0, 150.0)
     assert len(st.floor_days) == D.BASE_LOAD_DAYS
-    assert abs(st.base_load_at(day0 + 14 * 86400.0 + 3600.0 * 2.5) - 150.0) < 1e-6
+    assert abs(st.base_load_at(day0 + 15 * 86400.0 + 3600.0 * 2.5) - 150.0) < 1e-6
+
+
+def test_a_reading_of_a_few_exact_values_is_complete_at_once():
+    """INS-39, 2026-12-04: Home's Cistilna naprava is a template, 115 W while its plug is on, else 0, written
+    the moment the switch flips. Read as a meter polled every ~38 s, a new level waited three intervals (116 s)
+    to be confirmed, and the grid was read that far behind it (Hisa 18 s of its own + 113 s). A reading that
+    only ever takes a few exact values is never caught halfway: its latency is the floor, not its cadence's.
+    A measured reading (a plug's watts) never qualifies."""
+    t = T0
+    tpl, plug = D.PhaseState(), D.PhaseState()
+    for k in range(120):
+        t += 30.0 + (k % 5) * 4.0                      # on/off spells of 30-46 s
+        tpl.process(t, 115.0 if k % 2 else 0.0)
+        plug.process(t, (60.0 + (k % 7) * 0.3) if k % 2 else 0.0)
+    assert tpl.discrete and not plug.discrete
+    assert tpl.latency() == max(D.SUSTAIN_SECONDS, tpl.lag)
+    assert plug.latency() >= 3 * 30.0
+    assert D.PhaseState.from_dict(tpl.to_dict()).discrete
+    fresh = D.PhaseState()                             # too few readings yet to call it a template
+    for k in range(10):
+        fresh.process(T0 + 30.0 * k, 115.0 if k % 2 else 0.0)
+    assert not fresh.discrete
+
+
+def test_the_smoothing_never_lifts_an_hour_above_its_own_minimum():
+    """INS-37, 2026-12-04: the 3 h mean lifted a low hour by its high neighbours - Hisa read
+    309 W against a 159 W draw, the floor heating at ~380 W the hours either side. The
+    owner: the lower of the averaged and the hour's own minimum."""
+    st = D.PhaseState()
+    st.baseline, st.noise, st.level = 380.0, 5.0, 380.0
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+    for k in range(24 * 6):                             # 380 W all day, 159 W through 23:00-24:00
+        st.process(day0 + k * 600.0, 159.0 if k // 6 == 23 else 380.0)
+    st.process(day0 + 86400.0, 380.0)
+    assert st.base_load_at(day0 + 3600.0 * 23.5) <= 159.0 + 1e-6
+    assert abs(st.base_load_at(day0 + 3600.0 * 12.5) - 380.0) < 1e-6   # a flat stretch is untouched
+
+
+def test_a_sub_meters_zero_reading_is_its_device_off_and_counts_toward_its_base_load():
+    """INS-37, 2026-11-30: a plug reads exactly 0 W while its device is off. Left out as an
+    outage, its hour-of-day minimum was the device running - the Bee Room Heater's base load
+    read ~980 W and, subtracted from the site's, drove Kozolec's to 0. On a sub-meter
+    (zero_is_off, set by Fleet._run) a 0 is a draw; on the grid meter it stays an outage."""
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+
+    def heater(zero_is_off):
+        st = D.PhaseState()
+        st.baseline, st.noise, st.level = 0.0, 5.0, 0.0
+        st.zero_is_off = zero_is_off
+        for k in range(24 * 6):                         # a 1 kW heater on for 20 min of every hour, else 0 W
+            st.process(day0 + k * 600.0, 1000.0 if k % 6 < 2 else 0.0)
+        return st.base_load_at(day0 + 3600.0 * 2.5)
+
+    assert heater(True) == 0.0
+    assert abs(heater(False) - 1000.0) < 1e-6        # the grid meter's rule, as before
+
+    # the fleet marks its sub-meters' detectors, never the grid's
+    f = D.Fleet()
+    f.process({"a": [(day0 + 30.0, 300.0), (day0 + 90.0, 300.0)]},
+              {"Plug": {"a": [(day0 + 60.0, 0.0), (day0 + 120.0, 0.0)]}}, now_ts=day0 + 600.0)
+    assert f.subs["Plug"].zero_is_off is True and f.main.zero_is_off is False
+
+
+def _dropout(zero_is_off):
+    """Three phases, a 280 W base load running on A for an hour and a half,
+    then the meter silent 70 s and back with exactly 0 W on all three for one
+    reading, its real readings 3.5 s later (Home's SolarEdge M1 twice a day:
+    `m1_ac_power_a,-0.0,2026-10-06T18:42:50`). Returns the runs closed and the
+    A run's rise time."""
+    rnd = random.Random(1)
+    det = D.Detector()
+    det.zero_is_off = zero_is_off
+    rows = {p: [] for p in "abc"}
+    for p in "abc":
+        det.phases[p].floor_zero = True
+    t = T0
+
+    def feed(until, w):
+        nonlocal t
+        while t < until:
+            for k, p in enumerate("abc"):
+                rows[p].append((t + 0.01 * k, w[k] + rnd.uniform(-3, 3)))
+            t += rnd.choice((1.0, 2.0, 3.0))
+    feed(T0 + 1800, (200.0, 150.0, 300.0))         # the house idle
+    rise = t
+    feed(T0 + 7200, (480.0, 150.0, 300.0))         # the base load on A
+    t += 70.0                                       # the meter silent
+    for k, p in enumerate("abc"):
+        rows[p].append((t + 0.01 * k, 0.0))         # back with exactly 0 W
+    t += 3.5
+    feed(t + 1800, (480.0, 150.0, 300.0))
+    closed = det.process(rows, now_ts=t)
+    return det, closed + det.held, rise
+
+
+def test_a_single_zero_reading_on_a_house_phase_does_not_close_its_runs():
+    """INS-40, 2026-12-02: at Home the M1 meter goes silent ~70 s about twice
+    a day and reports exactly 0 W on all three phases for one reading. The
+    phases corroborated each other's fall, so the 0 closed every open run on
+    every phase and the same load started again 3.5 s later - Susilna's
+    20-hour base cut in two. A house reading of exactly 0 is the meter, not
+    the house (as _note_minimum reads it): skipped, the value before it held."""
+    det, closed, rise = _dropout(False)
+    assert not closed, [(r.phases, r.start - rise, r.end - rise) for r in closed]
+    opened = det.phases["a"].open_edges
+    assert len(opened) == 1 and opened[0].since == rise, [(o.since - rise, o.watts) for o in opened]
+
+
+def test_a_zero_reading_on_a_sub_meter_is_still_its_device_off():
+    """The converse: on a sub-meter (zero_is_off) 0 W is its device off, and
+    the 0 still ends the run."""
+    det, closed, rise = _dropout(True)
+    assert [(r.phases, r.start) for r in closed] == [("a", rise)], [(r.phases, r.start - rise, r.end - rise) for r in closed]
+
+
+def test_a_silent_plugs_held_zero_counts_in_every_hour_it_covered():
+    """INS-37, 2026-12-01: a plug at 0 W sends nothing until it changes, so the hours it
+    sat silent took the nearest hour read - one with its device running - and Kozolec's
+    power strip and pond filter (0 W since the day before) kept inflated base loads. The
+    held value is the reading in every hour of the silence, and a meter's base load now
+    is never above what it holds."""
+    day0 = (int(T0 // 86400) + 1) * 86400.0
+    st = D.PhaseState()
+    st.baseline, st.noise, st.level = 0.0, 5.0, 0.0
+    st.zero_is_off = True
+    st.process(day0 + 3600.0 * 1 + 60.0, 1000.0)         # 01:01 the device runs
+    st.process(day0 + 3600.0 * 1 + 1200.0, 0.0)          # 01:20 off - and nothing more until 10:05
+    st.process(day0 + 3600.0 * 10 + 300.0, 0.0)
+    assert st.base_load_at(day0 + 3600.0 * 5.5) == 0.0   # 05:00 was never read, but held 0
+    # the fleet's base load now: never above the held reading
+    f = D.Fleet()
+    det = D.Detector()
+    det.zero_is_off = True
+    st2 = det.phases["a"]
+    st2.zero_is_off = True
+    st2.process(day0 + 60.0, 1000.0)                     # only ever read running...
+    st2.process(day0 + 120.0, 0.0)                       # ...then off and silent
+    st2.floor_days = [[int(day0 // 86400), [1000.0] * 24]]
+    st2._floor_rev += 1
+    f.subs["Plug"] = det
+    assert f.base_load("Plug")[0] == 0.0
 
 
 def test_a_named_loads_live_watts_are_its_model_pulled_toward_the_phase_by_its_share_squared():
@@ -7057,6 +7627,70 @@ def test_pairs_of_a_few_tens_of_watts_are_not_joined_on_a_shared_stop():
     det = _stop_shared((1, 9, 0.93, 150.0), (2, 9, 0.93, 150.0), watts=35.0)
     det._join_shared_stops()
     assert len({s.signature for s in det.pairs}) == 2
+
+
+def _rise_shared(*pairs, evidence=1.0):
+    """A detector with one pair per ``(stop group, stop/start ratio, start W, runs)``, all opening on rise group 1,
+    each its own signature, every stop group 3 W in spread and a partner of the rise (``evidence``) at that ratio:
+    Home's old upright freezer, which starts well above where it stops."""
+    det = D.Detector()
+    det.phases["a"] = D.PhaseState()
+    det._votes = {}
+    ratio = {}
+    for i, (stop, r, watts, runs) in enumerate(pairs, 1):
+        det.edges.append(D.StepGroup(id=stop, phase="a", up=False, watts=watts * r, count=40.0, watts_mad=3.0))
+        pair = _pair(i, watts, dur=900.0, count=10, pf=0.8, runs=list(runs))
+        pair.signature = det._new_signature()
+        det.pairs.append(pair)
+        det._votes[i] = {-(1 * D.PAIR_ID_BASE + stop): 10.0}
+        ratio[stop] = r
+    det.partner_evidence = lambda rise, fall: evidence
+    det.pair_ratio = lambda rise, fall: (math.log(ratio[fall]), 0.02)
+    return det
+
+
+def test_pairs_opening_on_one_rise_group_are_one_signature():
+    """One start, two stop groups of a load whose stop sits lower (Home's old upright freezer): one signature."""
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.77, 153.0, [(2000.0, 2900.0)]))
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 1
+
+
+def test_pairs_on_one_rise_group_that_ran_at_once_stay_apart():
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0), (3000.0, 3900.0)]),
+                       (9, 0.77, 153.0, [(100.0, 1000.0), (3100.0, 4000.0)]))
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 2
+
+
+def test_a_shared_rise_group_with_a_different_stop_size_does_not_join():
+    """A wide rise group holding two loads' starts (the hidrofor's surge starts beside a 1 kW heater): their stops
+    differ by more than JOIN_POWER_FACTOR, so they are two loads."""
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.50, 153.0, [(2000.0, 2900.0)]))
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 2
+
+
+def test_a_shared_rise_group_joins_only_pairs_whose_stop_is_its_partner():
+    """Sharing a rise is weak evidence: each pair must close on a fall group that comes above chance while the rise
+    runs (partner_evidence), and the two rises must lie within JOIN_RISE_RANGES of the fall group's range."""
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.77, 153.0, [(2000.0, 2900.0)]), evidence=0.0)
+    det._join_shared_starts()
+    assert len({s.signature for s in det.pairs}) == 2
+    det = _rise_shared((8, 0.80, 150.0, [(0.0, 900.0)]), (9, 0.77, 190.0, [(2000.0, 2900.0)]))
+    det._join_shared_starts()             # 40 W apart, the falls' range ~12 W
+    assert len({s.signature for s in det.pairs}) == 2
+
+
+def test_a_length_split_never_blocks_a_signature_join():
+    """The daily rewrite's length split may separate a load's runs into pairs; it never keeps their signatures
+    apart (INS-36 decision 4; INS-41: Hiša's Talno gretje 47 -> 83 % in its main signature)."""
+    det = _stop_shared((1, 9, 0.93, 150.0), (2, 9, 0.93, 400.0))
+    det.pairs[0].split_s = 250.0
+    det.pairs[0].split_side = -1
+    assert not det.pairs[0].takes_len(400.0)
+    det._join_shared_stops()
+    assert len({s.signature for s in det.pairs}) == 1
 
 
 if __name__ == "__main__":

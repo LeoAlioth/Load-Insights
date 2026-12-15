@@ -31,9 +31,9 @@ CONF_BATTERY_CAPACITY_ENTITY = "battery_capacity_entity"
 # 2026-09-28 each device kept its own under "device_state_sensors" - see
 # insights.inputs.migrate_inputs.
 CONF_INPUT_LINKS = "input_links"
-# Energy dashboard devices (statistic ids) "Not in the house forecast": never
-# added to it, their energy always comes out of the own part of the meter that
-# holds them (insights.profile.assemble). Their own forecast sensors are unchanged.
+# The old "Not in the house forecast" list, removed 2026-12-11 (the owner): every
+# load is in the house forecast; the SOC planning leaves loads out per number
+# (CONF_PLAN_EXCLUDE_MAX / _MIN). Read only by the migration (__init__._migrate_plan).
 CONF_FORECAST_EXCLUDE = "forecast_exclude"
 
 # SOC planning (the "SOC planning" options page; insights/planning.py).
@@ -47,10 +47,36 @@ CONF_PLAN_CONSUMPTION_SCALE = "plan_consumption_scale"
 CONF_PLAN_FULL_SOC = "plan_full_soc"                  # the target counts down from here, in %
 CONF_PLAN_FULL_SOC_ENTITY = "plan_full_soc_entity"    # a number entity that takes over from it
 CONF_PLAN_MINIMUM_FLOOR = "plan_minimum_floor"
+# The minimum SOC held to [0, 100 %, or the target when lower] (planning.capped_minimum);
+# off by default: the raw value, as before (the owner, 2026-11-16, for Dom's 872 %)
+CONF_PLAN_MINIMUM_CAP = "plan_minimum_cap"
+# The target SOC held at least this many points above the minimum (planning.plan_all):
+# the dip must be covered before room is left for the sun (the owner, 2026-12-06)
+CONF_PLAN_TARGET_OFFSET = "plan_target_offset"
+# The Top buffer (named so 2026-12-11; the key kept): extra room left for the sun below the
+# Max SOC, in points of the pack (the owner, 2026-12-07:
+# the slots of a grid-charging inverter follow the target, so the forecast's own error is covered)
+CONF_PLAN_TARGET_MARGIN = "plan_target_margin"
+# On: the target is held above the minimum SOC (off-grid: the pack alone carries the dip).
+# Off (default): above the floor only (grid-tied: the grid carries the dip; the owner, 2026-12-07).
+CONF_PLAN_HOLD_ABOVE_MINIMUM = "plan_hold_above_minimum"
 CONF_PLAN_SPREAD = "plan_spread_evenly"               # devices planned with their energy spread evenly
+# kW the site may export (the owner, 2026-12-11): only the surplus above it needs room in the pack.
+# 0 = zero export / off-grid, today's figure.
+CONF_PLAN_EXPORT_LIMIT = "plan_export_limit"
+# Energy dashboard devices left out of the house forecast the Max SOC / the Min SOC is planned on
+# (the owner, 2026-12-11): chargers out of the Max SOC by default (ticked once, remembered in
+# CONF_PLAN_CHARGERS_SEEDED so an unticked one stays so), nothing out of the Min SOC.
+CONF_PLAN_EXCLUDE_MAX = "plan_exclude_max"
+CONF_PLAN_EXCLUDE_MIN = "plan_exclude_min"
+CONF_PLAN_CHARGERS_SEEDED = "plan_chargers_seeded"
+OCPP_DOMAIN = "ocpp"
+JUGGLER_EVSE = "evse"                                 # a Load Juggler entry's device_type for a charger
 PLAN_DEFAULTS = {
     CONF_PLAN_DAYS: 5, CONF_PLAN_PRODUCTION_SCALE: 1.0, CONF_PLAN_CONSUMPTION_SCALE: 1.0,
-    CONF_PLAN_FULL_SOC: 100, CONF_PLAN_MINIMUM_FLOOR: 10,
+    CONF_PLAN_FULL_SOC: 100, CONF_PLAN_MINIMUM_FLOOR: 10, CONF_PLAN_MINIMUM_CAP: False,
+    CONF_PLAN_TARGET_OFFSET: 5, CONF_PLAN_TARGET_MARGIN: 10, CONF_PLAN_HOLD_ABOVE_MINIMUM: False,
+    CONF_PLAN_EXPORT_LIMIT: 0.0,
 }
 PLAN_SENSORS = ("target", "minimum", "excess")
 # per sensor and side: (full hours, derate %/h)
@@ -60,6 +86,18 @@ PLAN_WEIGHTS = {"target": (24, 0.9), "minimum": (48, 0.5), "excess": (24, 0.0)}
 def plan_key(sensor: str, side: str, what: str) -> str:
     """The option for one sensor's one side: ``plan_target_consumption_full_hours``."""
     return f"plan_{sensor}_{side}_{what}"
+
+
+# Corrected solar forecast (insights/snow.py, docs/specs/2026-12-02-corrected-solar-forecast.md)
+CONF_SOLAR_CORRECTION = "solar_correction"            # on by default
+CONF_SOLAR_RAW_ENTRIES = "solar_raw_entries"          # empty: the dashboard's forecast entries, less this one
+CONF_SOLAR_LIMIT_ENTITIES = "solar_limit_entities"    # MPPT operation modes / a "PV limited" binary sensor
+CONF_SOLAR_DEFAULT_TILT = "solar_default_tilt"        # for a raw entry that carries no geometry
+SOLAR_DEFAULTS = {CONF_SOLAR_CORRECTION: True, CONF_SOLAR_DEFAULT_TILT: 30}
+WEATHER_TTL_S = 3600
+WEATHER_STALE_S = 6 * 3600
+WEATHER_PAST_DAYS = 14     # snow from two weeks back can still sit on the panels in a cold spell
+THROTTLE_SOC_MARGIN = 10   # fallback: an hour within this many points of full_soc may be throttled
 
 # Detection: the meter's raw per-phase readings. Active power is the one
 # that matters most; PF (or reactive power), current and voltage refine the
@@ -150,8 +188,19 @@ BASE_LOAD_MIN_W = 2.0
 # 2026-10-01, for a large site or slow storage; a slower one bought latency,
 # not accuracy, and an entry that stored one keeps it unread.
 DETECTION_BACKFILL_DAYS = 10
-DETECTION_SLICE_HOURS = 6
-PREFETCH_MAX_MIN = 15         # a pass this short reads every meter in one recorder query (detection._prefetch)
+# A gap the recorder fills (a fresh start, the stretch a restart missed) is read in slices of this many hours,
+# every meter in one query a slice (detection._recorder_rows): six hours of every meter at once was ~90 MB at Home
+DETECTION_SLICE_HOURS = 1
+# Streaming (docs/specs/2026-11-11-streaming-pipeline.md, the owner 2026-11-11): every STREAM_TICK_S the readings up to
+# STREAM_SETTLE_S ago are put in order, assembled and run, in one executor job. A meter's phases arrive within
+# milliseconds (Home's SolarEdge poll ~14 ms, its 3EMs ~1 ms, 2026-11-11), so one second holds a whole update; a
+# reading that arrives later than that, behind what its window ran, is dropped and counted (stream_late).
+# A step every 5 s, not every second (the owner, 2026-11-13, INS-33): the step's fixed costs - ~109 steps per 2 min
+# at Home, detector advance 2.3 s, assembling 1.5 s, ingest 1.05 s - made streaming ~5 s CPU per 2 min dearer than
+# the minute pass it replaced; the detector runs on the readings' clock, so the step size changes no answer, and
+# live power trails by up to 4 s more against a 60-80 s horizon
+STREAM_TICK_S = 5.0
+STREAM_SETTLE_S = 1.0
 # How long the detector's state may sit in memory unwritten. The snapshot is
 # the whole pair library - well over a hundred kilobytes - and writing
 # it every pass is what makes the polling interval expensive rather than the
@@ -230,6 +279,7 @@ JUGGLER_NORMAL_OPTION = "tank_normal_temperature"
 JUGGLER_NORMAL_SUFFIX = "_tank_normal_temperature"
 JUGGLER_AWAY_OPTION = "tank_away_temperature"
 JUGGLER_AWAY_SUFFIX = "_tank_away_temperature"
+JUGGLER_MODE_SUFFIX = "_operating_mode"      # the load's operating-mode select
 
 # Heat nudge, shadow mode (insights/heatnudge.py; the "Heat devices" options page): a list of
 # {name, source, kind, target, target_entity, activity_entity}, read with heatnudge.parse_devices.

@@ -289,6 +289,17 @@ def fit_temperature_response(rows: Sequence[Tuple[float, float, float, float, fl
     return TemperatureResponse(a[0], b[0], 1.0 - ssr / srr, n, "", a[1], b[1], crit, G, centre)
 
 
+def with_current_point(points: Sequence[Tuple[float, float]], current: Optional[float],
+                       hour_key: float) -> List[Tuple[float, float]]:
+    """``points`` plus the current reading at the start of the hour under way, unless a point already
+    covers that hour (at or before it): an hourly forecast starts at the NEXT hour, and interpolation
+    gives nothing before its first point (INS-24: today's room figure was always unknown)."""
+    pts = list(points)
+    if current is None or any(k <= hour_key for k, _ in pts):
+        return pts
+    return [(hour_key, current)] + pts
+
+
 def interpolate_hourly(points: Sequence[Tuple[float, float]], hour_keys: Sequence[float]) -> Dict[float, float]:
     """Linear interpolation of (epoch_seconds, value) points onto the given
     hour keys; hours outside the points' span get nothing. Providers hand out

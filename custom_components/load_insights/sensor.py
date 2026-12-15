@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime
-from typing import Any, Optional
+from datetime import datetime, timedelta
+from typing import Any, List, Optional
 
 from homeassistant.components.energy.data import async_get_manager
 from homeassistant.components.recorder import get_instance
@@ -26,9 +26,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (BASE_LOAD_GRID, BASE_LOAD_MIN_W, CONF_BASE_LOAD_PHASES,
-                    CONF_BATTERY_CAPACITY_ENTITY, CONF_HEAT_DEVICES, DOMAIN)
+                    CONF_BATTERY_CAPACITY_ENTITY, CONF_HEAT_DEVICES, CONF_SOLAR_RAW_ENTRIES, DOMAIN)
 from homeassistant.util import dt as dt_util
 
+from .insights.grid import usable_pv
 from .insights.heatnudge import parse_devices
 from .insights.planning import rate_from_wh, room_to_absorb
 
@@ -69,7 +70,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
     based = base_load_entities(hass, entry.entry_id)
     site = SiteModel.from_prefs((await async_get_manager(hass)).data, ignore=based)
     for energy in based:
-        for suffix in ("", "_room", "_rate"):
+        for suffix in ("", "_room", "_rate", "_room_model"):
             _forget(hass, "sensor", device_uid(entry.entry_id, energy) + suffix)
     # The state of charge is only forecastable where the Energy dashboard
     # gives a battery SOC and a capacity (or a capacity sensor is set). A site with no battery was
@@ -93,9 +94,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
     else:
         for key in [e[0] for e in PLAN_ENTITIES + SUN_ENTITIES] + [FULL_ENTITY[0]]:
             _forget(hass, "sensor", f"{entry.entry_id}_{key}")
+    # The corrected solar forecast and the usable solar beside it (insights/snow.py), wherever there is a
+    # raw forecast to correct: the options page's entries or the dashboard's
+    if site.solar_forecast_entries or entry.options.get(CONF_SOLAR_RAW_ENTRIES):
+        entities += [SolarDaySensor(coordinator, entry, *e) for e in SOLAR_ENTITIES]
+        entities.append(SolarPowerNowSensor(coordinator, entry))
+    else:
+        for key in [e[0] for e in SOLAR_ENTITIES] + [SolarPowerNowSensor.KEY]:
+            _forget(hass, "sensor", f"{entry.entry_id}_{key}")
     entities += [DeviceForecastSensor(coordinator, entry, d) for d in site.devices]
     entities += [DeviceRoomSensor(coordinator, entry, d) for d in site.devices]
     entities += [DeviceRateSensor(coordinator, entry, d) for d in site.devices]
+    # A room-model load's expected energy (INS-24): made once the load has the model's figures, and at
+    # setup for one made before (setup does not wait for the first refresh), so none sits unavailable
+    # on a device that never has a model
+    by_energy = {d.energy: d for d in site.devices}
+    registry = er.async_get(hass)
+    rooms = {d.energy for d in site.devices
+             if registry.async_get_entity_id("sensor", DOMAIN, device_uid(entry.entry_id, d.energy) + "_room_model")}
+    room_model_devices(coordinator.data, rooms)
+    entities += [DeviceRoomModelSensor(coordinator, entry, by_energy[e]) for e in rooms if e in by_energy]
+
+    @callback
+    def _follow_rooms() -> None:
+        add([DeviceRoomModelSensor(coordinator, entry, by_energy[e])
+             for e in room_model_devices(coordinator.data, rooms) if e in by_energy])
+
+    entry.async_on_unload(coordinator.async_add_listener(_follow_rooms))
     # Heat nudge, shadow mode: per configured heat device the COP index and the scorecard (the
     # would-nudge-now binary sensor is on the binary_sensor platform). A device taken off the
     # options page loses its entities here, so none is left unavailable in the registry.
@@ -324,14 +349,11 @@ class ForecastPowerSensor(_PowerW, _Base):
         }
         if fc.parts:
             attrs["parts"] = list(fc.parts)       # what the (built) forecast is the sum of
-        if self._which == "consumption" and data.forecast_left_out:
-            attrs["left_out_devices"] = list(data.forecast_left_out)
         if self._which == "remainder":
             # a young top-level device (own fit under PART_MIN_WEEKS) stays in the remainder
             attrs["subtracted_devices"] = [
                 d.label for d in data.site.remainder_devices()
-                if d.label in data.forecast_left_out
-                or (d.energy in data.devices and data.devices[d.energy].span_weeks >= PART_MIN_WEEKS)]
+                if d.energy in data.devices and data.devices[d.energy].span_weeks >= PART_MIN_WEEKS]
             # Before this instant at least one device was not yet metered, so
             # its energy is inside the remainder for those hours - by design.
             attrs["remainder_complete_since"] = (
@@ -467,12 +489,65 @@ class DeviceRoomSensor(CoordinatorEntity, SensorEntity):
         thermostat's kWh per degree (a tank or heater that Load Juggler runs) or the history ceiling."""
         data: Optional[InsightsData] = self.coordinator.data
         thermal = (data.device_thermal or {}).get(self._energy) if data else None
-        return {"source": "thermal" if thermal else "history",
-                **{k: v for k, v in (thermal or {}).items() if k != "modes"}}      # the modes sit on the forecast sensor
+        attrs = {"source": "thermal" if thermal else "history",
+                 **{k: v for k, v in (thermal or {}).items() if k != "modes"}}     # the modes sit on the forecast sensor
+        reason = getattr(self.coordinator, "thermal_reasons", {}).get(self._energy)
+        if reason and not thermal:
+            attrs["thermal_reason"] = reason   # a thermostat's device with no thermal figure says why (INS-35)
+        return attrs
 
     @property
     def available(self) -> bool:
         return super().available and self.native_value is not None
+
+
+def room_model_devices(data: Optional[InsightsData], known: set) -> List[str]:
+    """The devices whose room model has published its per-mode figures and which have no
+    DeviceRoomModelSensor yet; adds them to ``known``."""
+    new = [e for e, t in ((data.device_thermal or {}).items() if data is not None else ())
+           if (t or {}).get("modes") and e not in known]
+    known.update(new)
+    return new
+
+
+class DeviceRoomModelSensor(CoordinatorEntity, SensorEntity):
+    """The room model's expected energy today (INS-24): the forecast sensor's ``modes`` in a sensor of
+    its own, small enough for the recorder to keep (the forecast sensor's attributes are over its 16 KB,
+    so none of them is stored). Made only for a load that has the model's figures."""
+
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: InsightsCoordinator, entry: ConfigEntry, device) -> None:
+        super().__init__(coordinator)
+        self._energy = device.energy
+        self._attr_has_entity_name = True
+        self._attr_translation_key = "device_room_model"
+        self._attr_unique_id = device_uid(entry.entry_id, device.energy) + "_room_model"
+        self._attr_device_info = _child_device(entry, f"load_{device.label}", device.label, "Load")
+
+    def _modes(self) -> dict:
+        data: Optional[InsightsData] = self.coordinator.data
+        return (((data.device_thermal or {}).get(self._energy) or {}).get("modes") if data else None) or {}
+
+    @property
+    def native_value(self) -> Optional[float]:
+        return (self._modes().get("today_kwh") or {}).get("expected")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        m = self._modes()
+        if not m:
+            return {}
+        data: Optional[InsightsData] = self.coordinator.data
+        fc = ((data.devices or {}).get(self._energy) if data else None)
+        out = {k: m.get(k) for k in ("today_kwh", "tomorrow_kwh", "boost_share", "setpoints")}
+        # the history spread's figures beside the model's (the bench judges one against the other; the device
+        # forecast sensor's own attributes are too big for the recorder to keep)
+        out["spread_today_kwh"] = None if fc is None else round(fc.today_kwh, 2)
+        out["spread_tomorrow_kwh"] = None if fc is None else round(fc.tomorrow_kwh, 2)
+        return out
 
 
 class DeviceRateSensor(CoordinatorEntity, SensorEntity):
@@ -562,6 +637,11 @@ class DetectedLoadsSensor(_DetectionBase):
         self._link = f"/config/integrations/integration/{DOMAIN}#config_entry={entry.entry_id}"
         self._slow = None
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # its running list is written the moment what is running changes, not only each minute (INS-39)
+        self.async_on_remove(self._runner.listen_running(self.async_write_ha_state))
+
     def _slow_parts(self) -> tuple:
         """(the refs offered for naming, the look-alike suggestions), worked out again when a name
         changes or every LIBRARY_REFRESH_S, not every pass: on Home's Yellow this sensor's update was
@@ -617,7 +697,7 @@ class DetectedLoadsSensor(_DetectionBase):
             "named_loads": {n: [ref_label(r) for r in refs] for n, refs in self._runner.names_now().items()},
             # names whose pair a reset took, still looking for the load
             # that wore them - visible so they are not silently in limbo
-            "awaiting_name": [o.get("name") for o in self._runner.detector.orphan_names],
+            "names_waiting_for_load": [o.get("name") for o in self._runner.detector.orphan_names],
             # names detection gave by itself (insights/autoname.py), told from the owner's
             "auto_named": {n: m.get("kind") for n, m in sorted(self._runner.autonamer.marks.items())},
             "looks_like_one_device": levels,
@@ -801,7 +881,9 @@ class BatterySocForecastSensor(_GridBase):
         }
 
 
-PLAN_ENTITIES = (("soc_target", "target"), ("soc_minimum", "minimum"), ("daily_excess", "excess"),
+# keys renamed 2026-12-11 (soc_target -> max_soc, soc_minimum -> min_soc), entities moved by
+# __init__._migrate_plan so their history stays; Load Juggler's inverter reads ..._max_soc
+PLAN_ENTITIES = (("max_soc", "target"), ("min_soc", "minimum"), ("daily_excess", "excess"),
                  ("base_consumption", "base"))
 
 
@@ -851,7 +933,9 @@ class PlanSensor(CoordinatorEntity, SensorEntity):
     """One SOC planning reading (insights/planning.py): the target and the
     minimum in % of the pack, the daily excess in kWh (state: today's, the
     days in the ``days`` attribute). The values are RAW - negative where the
-    sun outruns the pack - and the consumer clamps. When an hour of the
+    sun outruns the pack - and the consumer clamps; only the minimum, with the
+    *Cap the minimum SOC* option on, is held to [0, 100 or the target], its raw
+    value in ``raw_value`` and what held it in ``capped_by``. When an hour of the
     horizon is missing the last reading stands, and ``held_since`` says so.
 
     The base consumption (``base``, W) rides on the same machinery and the
@@ -898,6 +982,104 @@ class PlanSensor(CoordinatorEntity, SensorEntity):
             return {}
         # the base consumption is never held: unknown is an answer, so it has no held_since
         return {**r["attributes"], **({"held_since": r["held_since"]} if "held_since" in r else {})}
+
+
+# (key, source, day offset, the rest of today only): source "solar" = the corrected forecast, "usable" = what
+# the house and the pack can take of it (grid.usable_pv), never folded into what the planner reads
+SOLAR_ENTITIES = (("solar_forecast_today", "solar", 0, False), ("solar_forecast_today_remaining", "solar", 0, True),
+                  ("solar_forecast_tomorrow", "solar", 1, False), ("solar_forecast_d2", "solar", 2, False),
+                  ("solar_forecast_d3", "solar", 3, False), ("solar_forecast_d4", "solar", 4, False),
+                  ("usable_solar_today", "usable", 0, False), ("usable_solar_tomorrow", "usable", 1, False),
+                  ("usable_solar_d2", "usable", 2, False), ("usable_solar_d3", "usable", 3, False),
+                  ("usable_solar_d4", "usable", 4, False))
+
+
+def _iso(k: float) -> str:
+    return dt_util.as_local(dt_util.utc_from_timestamp(k)).isoformat()
+
+
+def _solar_hours(data: Optional[InsightsData], source: str) -> Optional[dict]:
+    """Hour key -> kWh of the corrected forecast, or of the usable solar; None before the first pass."""
+    if data is None or data.solar is None:
+        return None
+    if source == "solar":
+        return data.solar.hourly_kwh
+    return usable_pv(data.grid) if data.grid is not None else None
+
+
+class SolarDaySensor(CoordinatorEntity, SensorEntity):
+    """One day of the corrected solar forecast (snow cover and the measured check, insights/snow.py) or of
+    the usable solar, in the Open-Meteo forecast's shape: the day's kWh, its hours in ``wh_hours``. Today's
+    corrected sensor also carries the raw forecast, the cover, the conditions factor and why a correction
+    is off (``reason``)."""
+
+    _unrecorded_attributes = frozenset({"wh_hours", "raw_wh_hours", "cover"})
+
+    def __init__(self, coordinator: InsightsCoordinator, entry: ConfigEntry, key: str, source: str, day: int,
+                 remaining: bool) -> None:
+        super().__init__(coordinator)
+        self._source, self._day, self._remaining = source, day, remaining
+        self._diagnostics = key == "solar_forecast_today"
+        on_site(self, entry, key)
+        self._attr_device_class = SensorDeviceClass.ENERGY
+        self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+        self._attr_suggested_display_precision = 1
+
+    def _hours(self) -> Optional[dict]:
+        hours = _solar_hours(self.coordinator.data, self._source)
+        if hours is None:
+            return None
+        now = dt_util.now()
+        day = (now + timedelta(days=self._day)).date()
+        start = now.replace(minute=0, second=0, microsecond=0).timestamp() if self._remaining else None
+        return {k: v for k, v in hours.items()
+                if dt_util.as_local(dt_util.utc_from_timestamp(k)).date() == day and (start is None or k >= start)}
+
+    @property
+    def available(self) -> bool:
+        return super().available and _solar_hours(self.coordinator.data, self._source) is not None
+
+    @property
+    def native_value(self) -> Optional[float]:
+        hours = self._hours()
+        return None if hours is None else round(sum(hours.values()), 3)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        hours = self._hours() or {}
+        out: dict[str, Any] = {"wh_hours": {_iso(k): round(v * 1000) for k, v in sorted(hours.items())}}
+        sol = self.coordinator.data.solar if self.coordinator.data is not None else None
+        if self._diagnostics and sol is not None:
+            out.update({
+                "raw_wh_hours": {_iso(k): round(sol.raw_kwh[k] * 1000) for k in sorted(hours) if k in sol.raw_kwh},
+                "cover": {_iso(k): round(sol.cover.get(k, 0.0), 2) for k in sorted(hours)},
+                "factor": round(sol.factor, 3), "ratio": None if sol.ratio is None else round(sol.ratio, 3),
+                "window_hours": sol.window_hours, "cover_reset": sol.cover_reset, "reason": sol.reason,
+                "ceiling_kwh": None if sol.ceiling_kwh is None else round(sol.ceiling_kwh, 2),
+                "weather_fetched": self.coordinator.weather_fetched})
+        return out
+
+
+class SolarPowerNowSensor(_PowerW, CoordinatorEntity):
+    """This hour's corrected solar forecast as power (W), like the Open-Meteo forecast's power now."""
+
+    KEY = "solar_forecast_power_now"
+
+    def __init__(self, coordinator: InsightsCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        on_site(self, entry, self.KEY)
+
+    @property
+    def available(self) -> bool:
+        return super().available and _solar_hours(self.coordinator.data, "solar") is not None
+
+    @property
+    def native_value(self) -> Optional[float]:
+        hours = _solar_hours(self.coordinator.data, "solar")
+        if hours is None:
+            return None
+        k = dt_util.now().replace(minute=0, second=0, microsecond=0).timestamp()
+        return round(hours.get(k, 0.0) * 1000)
 
 
 class _HeatBase(CoordinatorEntity, SensorEntity):
@@ -1167,9 +1349,12 @@ class BaseLoadEnergy(_BaseLoad, RestoreSensor):
 
 
 class NamedLoadPower(_PowerW, _DetectionBase):
-    """What a named load draws now (2026-10-13): its open runs from the
-    moment their start is declared, plus the runs that began and ended between
-    two passes, spread over the pass - see LIVE_NAME_SHARE.
+    """What a named load draws now: since 2026-11-12 the energy it drew since
+    its last write over the time since (detect.LivePower, streaming spec step
+    3), written at most every 5 s and at least every 60 s. Before that
+    (2026-10-13), its open runs from the moment their start is declared, plus
+    the runs that began and ended between two passes, spread over the pass -
+    see LIVE_NAME_SHARE.
 
     It was the energy of CLOSED runs divided by the pass (2026-09-18), never
     an open step - a step up with no partner had sat high for a day, and a
@@ -1187,6 +1372,15 @@ class NamedLoadPower(_PowerW, _DetectionBase):
         self._name = name
         self._attr_unique_id = load_uid(entry.entry_id, "power", name)
         self._attr_device_info = _child_device(entry, f"load_{name}", name, "Load")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # written when the runner writes this load's power (LivePower's throttle), not at every update
+        self.async_on_remove(self._runner.listen_live(self._name, self.async_write_ha_state))
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Not written with the other entities: see async_added_to_hass."""
 
     @property
     def native_value(self) -> Optional[float]:
@@ -1282,7 +1476,7 @@ class NamedLoadEnergy(_DetectionBase, RestoreSensor):
         return self._reading
 
     def _total(self) -> float:
-        return self._runner.fleet.energy_by_name().get(self._name, 0.0) / 1000.0
+        return self._runner.energy_by_name().get(self._name, 0.0) / 1000.0
 
     @callback
     def _handle_coordinator_update(self) -> None:

@@ -135,3 +135,10 @@ def build(consumption: Sequence[Sample], pv: Optional[Dict[float, float]] = None
             soc=(100.0 * level / capacity_kwh) if model_battery else None,
         ))
     return GridForecast(hours=tuple(rows), battery_modelled=model_battery, pv_hours=seen_pv)
+
+
+def usable_pv(g: GridForecast) -> Dict[float, float]:
+    """Hour key -> the PV the house and the pack can take: the forecast less what the walk above has
+    left over after a full pack (``-net_kwh``). The corrected forecast is what the panels could make;
+    this is shown beside it, never folded into what the planner reads."""
+    return {h.when.timestamp(): max(0.0, h.pv_kwh - max(0.0, -h.net_kwh)) for h in g.hours}

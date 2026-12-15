@@ -93,13 +93,17 @@ def _instrument(asm):
     today, cur = [], {}
     process, classify, density = D.Fleet.process, D.Detector._classify_step, D.Detector._by_density
 
-    def by_density(self, ph, up, since, size, keyed, kind, angle=None, where=""):
-        cur.update(size=size, angle=angle)
-        return density(self, ph, up, since, size, keyed, kind, angle, where)
+    def by_density(self, ph, up, since, size, keyed, where=""):
+        cur.update(size=size, angle=None)
+        return density(self, ph, up, since, size, keyed, where)
 
-    def classify_step(self, ph, since, watts, var, surge, window_ok=False, legs=None):
+    def classify_step(self, ph, since, watts, var, surge, window_ok=False, legs=None, at=None):
         cur.clear()
-        c = classify(self, ph, since, watts, var, surge, window_ok, legs)
+        c = classify(self, ph, since, watts, var, surge, window_ok, legs, at=at)
+        if not legs and at and ph not in self.phases:
+            # a multi-phase fall (_form_fall) names its legs in `at` only: split the size evenly,
+            # each leg's declared step (declared_at) still wins below
+            legs = [(lph, ls, watts / len(at)) for lph, ls in at]
         fleet = st["fleet"]
         name = st["names"].get(id(self))
         if name is None:

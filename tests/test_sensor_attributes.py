@@ -27,6 +27,7 @@ SENSOR = Path(__file__).resolve().parents[1] / "custom_components" / "load_insig
 # scalars each, worth having a history of.
 RECORDS_ITS_ATTRIBUTES = {
     "UnknownLoadPowerSensor", "BaseLoadSensor", "_Base", "_DetectionBase", "_GridBase",
+    "DeviceRoomModelSensor",       # INS-24: recorded for the room model's live judgement, ~0.3 KB
 }
 
 

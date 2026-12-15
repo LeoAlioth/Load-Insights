@@ -148,11 +148,77 @@ def test_the_days_of_each_mode_follow_their_setpoints():
     assert short["normal"][1] is None                                  # a day with an unknown hour is unknown
 
 
-def test_the_boost_share_counts_boost_against_normal_and_leaves_away_out():
-    targets = {h * H: (24.0 if h % 4 == 0 else 20.0) for h in range(48)}       # a quarter at boost
-    targets.update({(100 + h) * H: 7.0 for h in range(40)})                    # away hours do not count
-    assert abs(RM.boost_share(targets, 20.0, 24.0) - 0.25) < 1e-9
-    assert RM.boost_share({0.0: 24.0}, 20.0, 24.0) == 0.5                      # too few hours: halfway
+SP = {"away": 3.0, "normal": 16.0, "boost": 24.0}
+
+
+def test_boost_share_counts_away_hours():
+    # a day each at away, normal and boost, and a boost hour in four of the next day's normal: away hours are in the base
+    targets = {h * H: (3.0 if h < 24 else 16.0 if h < 48 else 24.0) for h in range(72)}
+    now = 71 * H
+    sh = RM.mode_shares(targets, SP, now)
+    assert all(abs(v - 1 / 3) < 1e-9 for v in sh.values())
+    assert abs(RM.boost_share(targets, SP, now) - 1 / 3) < 1e-9
+    # only the last 7 days count: older boost hours fall out
+    old = {h * H: 24.0 for h in range(100)}
+    old.update({(300 + h) * H: 3.0 for h in range(168)})
+    assert RM.boost_share(old, SP, 468 * H) == 0.0
+    assert RM.boost_share({0.0: 24.0}, SP, 1 * H) == 0.5                        # too few hours: halfway
+
+
+def _modes(operating_mode, targets=None, **kw):
+    m = RM.RoomModel(0.5, 35.0, 80.0, None, 200, 80, 0.2, 10.0, 10.0, 0.1)
+    outdoor = {h * H: 5.0 for h in range(48)}
+    targets = targets or {h * H: (24.0 if h % 5 == 0 else 3.0) for h in range(168)}     # a fifth at boost, the rest away
+    return m, RM.modes_figures(m, SP, 1000.0, outdoor, {}, {}, {}, targets, [(0.0, 24 * H), (24 * H, 48 * H)], 167 * H,
+                               operating_mode, **kw)
+
+
+def test_expected_follows_the_rooms_mode():
+    _, away = _modes("Freeze Protection")
+    day = away["today_kwh"]
+    s = away["boost_share"]
+    assert abs(s - 34 / 168) < 0.01 and away["base"] == "away"
+    assert abs(day["expected"] - ((1 - s) * day["away"] + s * day["boost"])) < 0.05     # s is published rounded
+    for mode in ("Normal", "Solar Priority"):
+        _, normal = _modes(mode)
+        d = normal["today_kwh"]
+        assert normal["base"] == "normal" and abs(d["expected"] - ((1 - s) * d["normal"] + s * d["boost"])) < 0.05
+    assert day["expected"] < normal["today_kwh"]["expected"]
+    # the mode cannot be read: the three-way split of the target history (here 4/5 away, 1/5 boost)
+    _, hist = _modes(None)
+    d = hist["today_kwh"]
+    assert hist["base"] == "history"
+    assert abs(d["expected"] - (0.8 * d["away"] + 0.2 * d["boost"])) < 0.15
+
+
+def test_a_room_above_its_setpoint_coasts_first():
+    m = RM.RoomModel(0.5, 35.0, 80.0, None, 200, 80, 0.2, 10.0, 10.0, 0.1)
+    flat = RM.daily_energy(m, 16.0, [5.0] * 24, 1000.0)
+    coast = RM.daily_energy(m, 16.0, [5.0] * 24, 1000.0, t_start=20.0)
+    assert abs(flat - coast - 0.5 * 4.0) < 1e-9                                  # C x 4 K held above the setpoint
+    assert RM.daily_energy(m, 16.0, [5.0] * 24, 1000.0, t_start=15.0) == flat    # below it: nothing to coast
+    assert RM.daily_energy(m, 16.0, [5.0] * 24, 1000.0, t_start=40.0) == 0.0     # never below zero
+    got = RM.daily_by_mode(m, {"away": 3.0}, {h * H: 5.0 for h in range(48)}, 1000.0, [(0.0, 24 * H), (24 * H, 48 * H)], t_start=[20.0, None])
+    assert got["away"][0] == 0.0 and got["away"][1] == 0.0                       # 3 C holds itself at 5 C outdoors anyway
+
+
+def test_forecast_hours_get_the_same_sun_as_measured_hours():
+    m = RM.RoomModel(0.5, 35.0, 80.0, 40.0, 200, 80, 0.2, 10.0, 10.0, 0.1)        # 40 W per kWh/h of sun
+    out = {h * H: 5.0 for h in range(48)}
+    sun = {h * H: 1.5 for h in range(8, 16)}                                         # kWh per hour, measured on day 1
+    sun_fc = {(24 + h) * H: 1.5 for h in range(8, 16)}                               # the same kWh, forecast on day 2
+    got = RM.modes_figures(m, SP, 1000.0, {k: v for k, v in out.items() if k < 24 * H}, {k: v for k, v in out.items() if k >= 24 * H},
+                           sun, sun_fc, {}, [(0.0, 24 * H), (24 * H, 48 * H)], 24 * H)
+    assert got["today_kwh"]["normal"] == got["tomorrow_kwh"]["normal"]
+    assert got["today_kwh"]["normal"] < RM.daily_by_mode(m, {"n": 16.0}, out, 1000.0, [(0.0, 24 * H)])["n"][0]   # the sun did lower it
+
+
+def test_a_short_hole_in_the_outdoor_series_is_bridged():
+    m = RM.RoomModel(0.5, 35.0, 80.0, None, 200, 80, 0.2, 10.0, 10.0, 0.1)
+    holed = {h * H: 5.0 for h in range(24) if h != 5}
+    assert RM.daily_by_mode(m, {"n": 16.0}, holed, 1000.0, [(0.0, 24 * H)])["n"][0] is not None
+    long = {h * H: 5.0 for h in range(24) if h not in (5, 6, 7)}
+    assert RM.daily_by_mode(m, {"n": 16.0}, long, 1000.0, [(0.0, 24 * H)])["n"][0] is None
 
 
 def test_merged_hours_keep_old_rows_take_fresh_ones_and_prune():
@@ -166,6 +232,100 @@ def test_merged_hours_keep_old_rows_take_fresh_ones_and_prune():
     assert str(int(5 * H)) in merged                                            # inside the keep window: stays
     gone, *_ = RM.merge_hours(old, {}, [], {}, {}, {}, now, keep_days=1)
     assert str(int(5 * H)) not in gone                                          # outside it: pruned
+
+
+def test_live_rows_pick_the_attribute_as_it_stood_at_the_hour():
+    import roommodel_bench as RB
+    states = [(10 * H, {"modes": {"tomorrow_kwh": {"expected": 1.0}}}),
+              (17 * H, {"modes": {"tomorrow_kwh": {"expected": 2.0}}}),      # the last one up to 18:00
+              (19 * H, {"modes": {"tomorrow_kwh": {"expected": 3.0}}})]      # after: not seen yet
+    path = ("modes", "tomorrow_kwh", "expected")
+    assert RB.attr_at(states, 18 * H, path) == 2.0
+    assert RB.attr_at(states, 18 * H, ("modes", "today_kwh", "expected")) is None     # absent: unknown, not zero
+    assert RB.attr_at(states, 9 * H, path) is None                                     # no state yet: dropped, not filled
+
+
+def test_live_rows_read_the_model_sensor_and_fall_back_to_the_snapshots():
+    import roommodel_bench as RB
+    snap = [(10 * H, {"modes": {"tomorrow_kwh": {"expected": 1.0}}, "tomorrow_kwh": 4.0})]
+    model = [(17 * H, {"tomorrow_kwh": {"expected": 2.0}, "boost_share": 0.1})]
+    path = ("modes", "tomorrow_kwh", "expected")
+    assert RB.live_attr({"fc": snap, "model": model}, 18 * H, path) == 2.0                 # the recorded sensor first
+    assert RB.live_attr({"fc": snap, "model": model}, 18 * H, ("modes", "boost_share")) == 0.1
+    assert RB.live_attr({"fc": snap, "model": []}, 18 * H, path) == 1.0                    # none recorded: the snapshot
+    assert RB.live_attr({"fc": snap, "model": model}, 18 * H, ("tomorrow_kwh",)) == 4.0    # the spread stays on fc
+
+
+def test_the_spread_is_read_from_the_model_sensor_when_it_has_it():
+    import roommodel_bench as RB
+    fc = [(10 * H, {"tomorrow_kwh": 4.0, "today_kwh": 3.0})]
+    model = [(17 * H, {"spread_tomorrow_kwh": 5.0, "spread_today_kwh": 6.0})]
+    assert RB.live_attr({"fc": fc, "model": model}, 18 * H, ("tomorrow_kwh",)) == 5.0
+    assert RB.live_attr({"fc": fc, "model": model}, 18 * H, ("today_kwh",)) == 6.0
+    assert RB.live_attr({"fc": fc, "model": [(17 * H, {"boost_share": 0.1})]}, 18 * H, ("tomorrow_kwh",)) == 4.0   # an older sensor row
+
+
+def test_days_with_a_silent_room_thermometer_are_left_out():
+    import roommodel_bench as RB
+    d = 86400.0
+    # readings every hour, then silence from 17:30 on day 2 until 09:00 on day 4 (the Bee Room, 2026-11-30)
+    tin = [(i * H, 5.0) for i in range(0, 41)] + [(2 * d + 9 * H, 2.8)]
+    gaps = RB.stale_gaps(tin, 60 * H)
+    assert gaps == [(40 * H, 2 * d + 9 * H)]
+    assert RB.stale_day(gaps, 1 * d, 2 * d) is True and RB.stale_day(gaps, 0.0, 1 * d) is False
+    assert RB.stale_day(gaps, 2 * d, 3 * d) is True
+    assert RB.stale_day(gaps, 3 * d, 4 * d) is False
+    short, long = (RB.STALE_H - 1) * H, (RB.STALE_H + 1) * H
+    assert RB.stale_gaps([(0.0, 5.0)], short) == [] and RB.stale_gaps([(0.0, 5.0)], long) == [(0.0, long)]     # silent to the end of the window
+    assert RB.stale_day([], 0.0, d) is False
+
+
+UA_OUT, UA_GND, T_GND = 25.0, 15.0, 4.0        # a room that also leaks to the ground at a nearly fixed temperature
+
+
+def simulate_ground(blocks, cold_set=3.0, warm_set=20.0, heater_w=1000.0, step=0.2, seed=3):
+    """Alternating 2-day blocks of a warm room (setpoint 20) and a cold one (setpoint 3) with a ground link."""
+    rng = random.Random(seed)
+    t_in, on = 20.0, False
+    temps, energy, outdoor = {}, [], {}
+    for h in range(blocks * 48 + 1):
+        key = h * H
+        temps[key] = round(t_in / step) * step
+        outdoor[key] = round(outdoor_at(h / 24.0) - ((h // 48) % 2) * 10.0 + rng.gauss(0, 0.1), 1)     # colder in the cold blocks
+        if h == blocks * 48:
+            break
+        sp = cold_set if (h // 48) % 2 else warm_set
+        kwh = 0.0
+        for m in range(60):
+            if t_in < sp - 0.5:
+                on = True
+            elif t_in > sp:
+                on = False
+            p = heater_w if on else 0.0
+            to = outdoor_at((h + m / 60.0) / 24.0) - ((h // 48) % 2) * 10.0
+            t_in += (p - UA_OUT * (t_in - to) - UA_GND * (t_in - T_GND)) / C_WH / 60.0
+            kwh += p / 60.0 / 1000.0
+        energy.append((key, kwh))
+    return temps, energy, outdoor
+
+
+def test_a_room_with_a_ground_link_is_judged_at_3_degrees_by_the_separate_coefficients():
+    temps, energy, outdoor = simulate_ground(8)
+    rows = RM.hourly_rows(temps, energy, outdoor)
+    truth = 24 * max(UA_OUT * (3.0 - (-2.0)) + UA_GND * (3.0 - T_GND), 0.0) / 1000.0           # kWh to hold 3 C at -2 C
+    cold = [-2.0] * 24
+    was = RM.SEPARATE_COEFFICIENTS
+    try:
+        RM.SEPARATE_COEFFICIENTS = False
+        one = RM.fit(rows, RM.quantum(temps))
+        RM.SEPARATE_COEFFICIENTS = True
+        two = RM.fit(rows, RM.quantum(temps), why := {})
+    finally:
+        RM.SEPARATE_COEFFICIENTS = was
+    assert two is not None, why
+    assert abs(RM.daily_energy(two, 3.0, cold, 1000.0) - truth) <= 0.10 * truth
+    # the single UA does not hold: refused, or far off (the 2026-11-29 Bee Room: 2.57 kWh modelled against 1.09)
+    assert one is None or abs(RM.daily_energy(one, 3.0, cold, 1000.0) - truth) > 0.10 * truth
 
 
 if __name__ == "__main__":
